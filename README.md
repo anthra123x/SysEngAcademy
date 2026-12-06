@@ -1,122 +1,212 @@
-# SysEng Academy 🎓
+# SysEng Academy
 
-Plataforma de aprendizaje para estudiantes de Ingeniería de Sistemas: rutas de estudio estructuradas, cursos interactivos y asistente de IA.
+Plataforma educativa interactiva para Ingeniería de Software con rutas de aprendizaje guiadas, lecciones prácticas, editor CodeMirror en vivo, retos algorítmicos en CodeLab, evaluación por sandbox externo y asistente de IA integrado del lado servidor.
 
-## Arquitectura
+---
 
-```
-ariscourse/
-├── backend/   → API REST Laravel 13 + auth JWT stateless (con fallback Sanctum) + PostgreSQL
-└── frontend/  → SPA Angular 22 (standalone, signals) — consumo de la API
-```
+## 1. Arquitectura y flujo de datos
 
-### Backend (Laravel 13)
+El frontend Angular se sirve desde Vercel (`www.sysengacademy.site`) y enruta de forma transparente las peticiones `/api/*` hacia el backend Laravel en Render mediante rewrites same-origin. Esto permite operar con cookies `HttpOnly` + `SameSite=Lax` sin exponer JWTs ni credenciales en el navegador.
 
-- **Auth**: registro/login/logout con **JWT stateless** (HS256, `firebase/php-jwt`). El guard `jwt` se consulta primero en rutas protegidas (`auth:jwt,sanctum`): no toca la BD por token (ideal con bases frías como Neon) y resuelve el usuario con caché de perfiles; `sanctum` queda como fallback para tokens legados y tests. El logout revoca el JWT vía blacklist en caché.
-- **Rendimiento**: caché de respuestas en **archivo** (`CACHE_STORE=file`) para contenido público (categorías, rutas, cursos, home) con TTLs de 5 min a 24 h. El endpoint **`GET /api/home`** agrega categorías + rutas + cursos en **una sola llamada** cacheada. Los seeders hacen `Cache::flush()` al final para que el contenido nuevo invalide la caché.
-- **Dominio**: usuarios (student/instructor/admin), categorías, rutas de aprendizaje con niveles, cursos → módulos → lecciones, quizzes, inscripciones y progreso de lecciones.
-- **IA**: servicio multi-proveedor (`App\Services\AiService`) — OpenAI, Gemini o Anthropic (en producción: OpenRouter). El chat soporta **streaming SSE** (`POST /api/ai/conversations/{id}/stream`) para mostrar la respuesta token a token. Además hay IA contextual bajo demanda: `POST /api/ai/ask` (preguntas con contexto de la lección, revisión de código) y `POST /api/ai/practice` (genera mini-quizzes personalizados en JSON).
-- **Interactividad**: el player de lección evalúa quizzes **server-side** (`POST /api/lessons/{id|slug}/quiz/attempt`) — las respuestas correctas nunca viajan al cliente; `GET /api/lessons/{slug}` devuelve `completed`, `prev_lesson`/`next_lesson` y el contenido estructurado en bloques. `POST .../complete` acepta id o slug.
-- **BD**: PostgreSQL (por defecto Neon en la nube). 15 migraciones + seeders de contenido real.
-
-| Endpoint público | Descripción |
-|---|---|
-| `POST /api/auth/register` · `POST /api/auth/login` | Registro y login (emite JWT) |
-| `GET /api/home` | **Datos agregados del home** (categorías + rutas + cursos destacados, cacheado) |
-| `GET /api/categories` | Categorías |
-| `GET /api/learning-paths` · `GET /api/learning-paths/{slug}` | Rutas de aprendizaje |
-| `GET /api/courses` · `GET /api/courses/{slug}` | Cursos (con filtros) |
-| `GET /api/lessons/{slug}` | Lección (preview público, resto requiere inscripción) |
-
-| Endpoint protegido (`auth:jwt,sanctum`) | Descripción |
-|---|---|
-| `POST /api/auth/logout` · `GET /api/auth/me` | Sesión (logout revoca el JWT) |
-| `GET/POST /api/enrollments` · `POST /api/lessons/{id}/complete` | Inscripciones y progreso |
-| `POST /api/lessons/{id\|slug}/quiz/attempt` | **Evalúa un intento de quiz server-side** (feedback por pregunta + puntaje) |
-| `GET/POST /api/ai/conversations...` · `POST .../stream` | Chat con asistente IA (streaming SSE) |
-| `POST /api/ai/ask` | **Pregunta contextual** (con `lesson_id` y opcional `kind: explain/code_review`) |
-| `POST /api/ai/practice` | **Genera un mini-quiz de práctica** personalizado (JSON) |
-
-### Frontend (Angular 22)
-
-- Rutas: `/` (home), `/rutas`, `/cursos`, `/cursos/:slug`, `/asistente` (IA), `/perfil`, `/auth/login`, `/auth/registro`.
-- Componentes standalone con señales (`signal`/`computed`), lazy loading y design system propio (variables CSS + SCSS).
-- El home consume **un solo endpoint** (`/api/home`); el chat IA consume el streaming SSE por `fetch` y renderiza la respuesta token a token con cursor de escritura.
-
-## Requisitos
-
-- PHP ≥ 8.3 (con `pdo_pgsql`) · Composer
-- PostgreSQL (o Neon en la nube)
-- Bun ≥ 1.4 (o Node 22+)
-
-## Montaje
-
-```bash
-# 1) Backend
-cd backend
-composer install
-cp .env.example .env        # configura DB, AI_PROVIDER, etc.
-php artisan key:generate
-php artisan migrate --seed  # esquema + contenido de ejemplo
-php artisan serve           # http://localhost:8000
-
-# 2) Frontend (otra terminal)
-cd frontend
-bun install
-bun run start               # http://localhost:4200
+```mermaid
+flowchart LR
+    B[Navegador / Angular 22 SPA] -->|HTTPS /| V[Vercel Edge CDN + CSP]
+    B -->|HTTPS same-origin /api/*| P[Vercel Rewrite Proxy]
+    P -->|HTTPS| R[Render Docker: Nginx + PHP-FPM 8.4 + Supervisord]
+    R -->|PDO SSL| PG[(PostgreSQL: Neon Prod / Local & CI)]
+    R -->|phpredis| RD[(Redis Cache / Rate Limit)]
+    R -->|HTTPS| SB[Sandbox Externo: Piston v2 / Judge0]
+    R -->|HTTPS Bearer| AI[OpenRouter AI API]
+    R -->|HTTPS API| ML[Resend Transactional Mail]
 ```
 
-### Usuarios de ejemplo (seed)
+Detalles operativos adicionales y runbooks de seguridad se encuentran en [Manual de Arquitectura y Seguridad](docs/SECURITY_AND_ARCHITECTURE_MANUAL.md).
 
-| Rol | Email | Password |
-|---|---|---|
-| Admin | `admin@sysengacademy.dev` | `admin1234` |
-| Instructor | `instructor@sysengacademy.dev` | `instructor1234` |
-| Estudiante | `estudiante@sysengacademy.dev` | `estudiante1234` |
+---
 
-### Asistente de IA
+## 2. Stack tecnológico
 
-Para activarlo, configurar en `.env`:
+| Capa | Tecnología | Versión / Configuración |
+| --- | --- | --- |
+| Frontend | Angular, TypeScript, RxJS, Zone.js | Angular `^22.2.0`, TypeScript `~6.0.2`, RxJS `~7.8.0` |
+| Editor e UI | CodeMirror 6, Three.js, Lucide Angular | CodeMirror `^6.0.2`, Three.js `^0.186.1`, Lucide `^1.0.0` |
+| Toolchain JS | Bun | `bun@1.4.2` (`frontend/bun.lock`) |
+| Backend | PHP, Laravel Framework, PHP-JWT, Socialite | PHP `^8.3` (Docker `8.4`), Laravel `^13.17`, `firebase/php-jwt ^7.2`, `laravel/socialite ^5.31` |
+| Base de datos | PostgreSQL | Neon (producción con `DB_SSLMODE=require`), PostgreSQL 16 (local y CI) |
+| Caché / Colas | Redis / Database Queue + Supervisord | `phpredis`, `CACHE_STORE=redis` cuando existe `REDIS_URL` |
+| Sandbox de código | Motor externo Piston v2 o Judge0 | Configurado vía `SANDBOX_ENGINE_URL` (`pseint` interpretado en cliente) |
+| Despliegue y CI | Vercel, Render Docker, GitHub Actions | `vercel.json`, `render.yaml`, `.github/workflows/ci.yml` |
 
+---
+
+## 3. Estructura del repositorio
+
+```text
+.
+├── .github/workflows/          # CI (ci.yml) y sonda manual de disponibilidad (keep-alive.yml)
+├── backend/                    # API Laravel 13 (monolito modular + Nginx/PHP-FPM/Supervisord Docker)
+│   ├── app/
+│   │   ├── Auth/               # JwtGuard (lectura cookie HttpOnly / Bearer + revocación)
+│   │   ├── Http/               # Controladores API y middleware (EnforceCookieCsrfOrigin, roles)
+│   │   ├── Modules/            # Módulos de dominio (Auth, Academy, Performance)
+│   │   ├── Services/           # AuthTokenService, SandboxExecutorService, AiService, LanguageRegistry, etc.
+│   │   └── Support/            # DatabaseSafetyGuard (aislamiento contra Neon en local/testing)
+│   ├── config/                 # cors.php, sandbox.php, auth.php, cache.php, logging.php, services.php
+│   ├── database/               # 34 migraciones y seeders idempotentes
+│   ├── docker/                 # entrypoint.sh, nginx.conf, supervisord.conf, run-worker.sh, run-scheduler.sh
+│   ├── routes/api.php          # Contratos REST y SSE
+│   └── tests/                  # Suite PHPUnit (Unit y Feature) sobre PostgreSQL aislado
+├── docs/                       # Manual de arquitectura/seguridad y análisis de hallazgos
+├── frontend/                   # SPA Angular 22 + proxy local (proxy.conf.json) + scripts públicos CSP
+│   ├── public/                 # analytics-init.js, sw-register.js (sin inline scripts)
+│   └── src/app/
+│       ├── core/               # Servicios (api, auth, ai-chat, code-execution), guards e interceptores
+│       └── features/           # home, learning-paths, courses, codelab, profile, teacher, onboarding, auth
+├── Dockerfile                  # Imagen unificada raíz para despliegue Docker
+├── render.yaml                 # Servicio web Render, preDeployCommand y healthCheckPath
+└── vercel.json                 # Rewrite /api/* -> backend + headers CSP y caché estática
 ```
-AI_PROVIDER=openai        # openai | gemini | anthropic | placeholder | openrouter
-AI_API_KEY=tu_key
-```
 
-Con `AI_PROVIDER=openrouter` el chat puede consumir el endpoint en streaming:
+---
 
-```
-POST /api/ai/conversations/{id}/stream   →  text/event-stream (SSE)
-```
+## 4. Requisitos previos
 
-## Mapa de módulos
+- **Bun** `1.4.2+`
+- **PHP** `8.3+` (probado en `8.4` / `8.5`) con extensiones `pdo_pgsql`, `pgsql`, `mbstring`, `openssl`, `curl`, `zip` (y `redis`/`phpredis` si se usa Redis)
+- **Composer** `2.x`
+- **PostgreSQL** `16+` local (se recomienda bases separadas para desarrollo y pruebas, p. ej. `syseng_academy` y `syseng_academy_test`)
+- **Docker** (opcional para construir la imagen de producción y verificar el contenedor)
 
-| Módulo | Ruta | Responsabilidad | README local |
-|---|---|---|---|
-| Home | `frontend/src/app/features/home` | Vista principal agregada, landing técnica y catálogo rápido | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/home/README.md) |
-| Auth | `frontend/src/app/features/auth` | Login, registro, verificación PIN, recuperación y callbacks OAuth con animación halftone | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/auth/README.md) |
-| Onboarding | `frontend/src/app/features/onboarding` | Inducción interactiva, calibración diagnóstica y recomendación de rutas | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/onboarding/README.md) |
-| AI Companion | `frontend/src/app/features/ai-companion` | Consola interactiva flotante Developer CLI Drawer (`syseng:copilot`) | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/ai-companion/README.md) |
-| Perfil | `frontend/src/app/features/profile` | Panel de control de estudiante, logros, XP y clasificación sin rachas | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/profile/README.md) |
-| CodeLab | `frontend/src/app/features/codelab` | Arena de retos de programación, solver con CodeMirror, ejecución multilingüe y ranking | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/codelab/README.md) |
-| Cursos | `frontend/src/app/features/courses` | Catálogo de cursos, temarios curriculares y aula interactiva con editor de código | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/courses/README.md) |
-| Rutas de Aprendizaje | `frontend/src/app/features/learning-paths` | Itinerarios guiados, niveles curriculares y avance por etapas | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/features/learning-paths/README.md) |
-| Layout | `frontend/src/app/layout` | Encabezado global (Navbar), barra móvil (BottomNav) y pie de página | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/layout/README.md) |
-| Shared | `frontend/src/app/shared` | Componentes transversales, iconos y fondo interactivo dinámico de símbolos ASCII | [README local](file:///home/omicron/Documentos/sysengacademy/frontend/src/app/shared/README.md) |
+---
 
-## Testing
+## 5. Variables de entorno
 
-```bash
-cd backend
-php artisan test          # +20 tests: smoke API, JWT/logout, guard, interactividad (quiz server-side, IA contextual/SSE)
-vendor/bin/pint           # estilo de código (Laravel Pint)
-```
+Plantilla base en [backend/.env.example](backend/.env.example). Variables críticas para ejecución y despliegue:
 
-Los tests de feature usan la BD configurada (con transacciones de rollback) y requieren haber ejecutado `migrate --seed` previamente.
+| Variable | Tipo | Obligatoria | Descripción | Ejemplo seguro |
+| --- | --- | --- | --- | --- |
+| `APP_ENV` | string | Sí | Entorno de ejecución Laravel | `local` / `production` |
+| `APP_KEY` | string | Sí | Clave de cifrado y firma HMAC de Laravel | `base64:clave-generada-localmente` |
+| `APP_URL` | string | Sí | URL base del servicio backend | `http://localhost:8000` |
+| `FRONTEND_URL` | string | Sí | Origen público del SPA para redirecciones y CSRF | `http://localhost:4200` |
+| `DB_CONNECTION` | string | Sí | Driver de base de datos | `pgsql` |
+| `DB_HOST` | string | Sí | Host PostgreSQL (Neon en prod, local en dev) | `127.0.0.1` |
+| `DB_PORT` | int | Sí | Puerto PostgreSQL | `5432` |
+| `DB_DATABASE` | string | Sí | Nombre de la base de datos | `syseng_academy` |
+| `DB_USERNAME` | string | Sí | Usuario PostgreSQL | `postgres` |
+| `DB_PASSWORD` | string | Sí | Contraseña PostgreSQL | `reemplazar-por-secreto-local` |
+| `DB_SSLMODE` | string | En prod | Modo TLS hacia PostgreSQL | `require` |
+| `JWT_SECRET` | string | Sí | Secreto de firma HS256 para JWT y OAuth state | `reemplazar-por-hex-de-64-bytes` |
+| `JWT_TTL` | int | No | Duración del access token en minutos | `60` |
+| `JWT_REFRESH_TTL` | int | No | Duración del refresh token en minutos | `10080` |
+| `CORS_ALLOWED_ORIGINS` | csv | Sí | Lista blanca de orígenes CORS y CSRF | `http://localhost:4200,https://www.sysengacademy.site` |
+| `TRUSTED_PROXIES` | csv | En prod | Subredes o IPs de proxy confiables | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` |
+| `SANDBOX_ENGINE_PROVIDER` | string | Sí | Motor de sandbox remoto (`piston` o `judge0`) | `piston` |
+| `SANDBOX_ENGINE_URL` | url | Sí | Endpoint base del sandbox externo | `https://emkc.org/api/v2/piston` |
+| `SANDBOX_API_KEY` | string | Depende | Token Bearer opcional del sandbox externo | `reemplazar-si-aplica` |
+| `SANDBOX_TIMEOUT_SECONDS` | int | No | Timeout por petición al sandbox | `12` |
+| `SANDBOX_MAX_TEST_CASES` | int | No | Tope de casos de prueba por ejecución | `20` |
+| `AI_PROVIDER` | string | Sí | Proveedor IA (`openrouter`, `openai`, `gemini`, `anthropic`) | `openrouter` |
+| `AI_API_KEY` | string | Sí | Clave API del proveedor IA (solo backend) | `reemplazar-por-api-key` |
+| `RESEND_API_KEY` | string | En prod | Clave API de correo transaccional Resend | `reemplazar-por-api-key` |
+| `SEED_ADMIN_EMAIL` | string | Solo seed | Correo del usuario administrador inicial | `admin@sysengacademy.site` |
+| `SEED_ADMIN_PASSWORD` | string | Solo seed | Contraseña inicial para `UserSeeder` | `reemplazar-por-clave-fuerte` |
+| `GITHUB_CLIENT_ID` / `SECRET` | string | En OAuth | Credenciales OAuth GitHub | `reemplazar-por-credencial` |
+| `GOOGLE_CLIENT_ID` / `SECRET` | string | En OAuth | Credenciales OAuth Google | `reemplazar-por-credencial` |
 
-## Notas de entorno
+---
 
-- La BD Neon responde con latencia de 4–20 s por conexión fría y puede quedar inaccesible unos minutos si el compute escala a cero; usar el pooler regional o PostgreSQL local para desarrollo más ágil. El caché de respuestas (`CACHE_STORE=file`) mitiga el impacto en contenido público siempre que la caché esté tibia.
-- `phpunit.xml` apunta a la conexión `pgsql` (el build de PHP del entorno no incluye `pdo_sqlite`).
-- **JWT**: `JWT_TTL` (minutos, por defecto 10080 = 7 días) y `JWT_SECRET` (opcional; si no se define usa `APP_KEY`).
-- No cachear modelos Eloquent en el store de archivo: el `FileStore` no deserializa objetos (`__PHP_Incomplete_Class`). Cachear siempre arrays planos (`->toArray()`).
+## 6. Instalación y ejecución
+
+### Desarrollo local
+
+1. **Provisionar PostgreSQL local (desarrollo y pruebas aisladas)**:
+   ```sql
+   CREATE USER syseng WITH PASSWORD 'tu-clave-local';
+   CREATE DATABASE syseng_academy OWNER syseng;
+   CREATE DATABASE syseng_academy_test OWNER syseng;
+   ```
+
+2. **Configurar e iniciar el backend**:
+   ```bash
+   cd backend
+   cp .env.example .env
+   composer install
+   php artisan key:generate
+   php artisan migrate --seed
+   php artisan serve --host=127.0.0.1 --port=8000
+   ```
+
+3. **Configurar e iniciar el frontend (proxy `/api` hacia `127.0.0.1:8000`)**:
+   ```bash
+   cd frontend
+   bun install --frozen-lockfile
+   bun run start
+   ```
+   `angular.json` utiliza `frontend/proxy.conf.json` para redirigir `/api/*` al backend local manteniendo cookies `HttpOnly` same-origin en `http://localhost:4200`.
+
+### Producción (Docker)
+
+La imagen raíz y `backend/Dockerfile` instalan dependencias PHP 8.4 (incluyendo `pdo_pgsql`, `phpredis`, Nginx y Supervisord). Las migraciones se ejecutan fuera del arranque web vía `preDeployCommand: php artisan migrate --force` en `render.yaml` (`RUN_MIGRATIONS_ON_BOOT=false` por defecto).
+
+---
+
+## 7. Contratos y endpoints principales
+
+### Salud y plataforma
+- `GET /api/ping` -> `200 text/plain` (`pong`). Liveness sin I/O externo.
+- `GET /api/health` -> `200` (o `503` si falla PostgreSQL o Redis cuando `CACHE_STORE=redis`):
+  ```json
+  {
+    "status": "ok",
+    "service": "SysEng Academy API",
+    "database": "connected",
+    "cache": "file",
+    "timestamp": 1765000000
+  }
+  ```
+
+### Autenticación, sesión por cookies `HttpOnly` y OAuth PKCE
+- `POST /api/auth/login`: establece cookies `HttpOnly` (`syseng_token` y `syseng_refresh`) y devuelve únicamente los datos públicos del usuario (sin exponer JWT en el cuerpo JSON).
+- `POST /api/auth/refresh`: rota `syseng_refresh` (single-use) y renueva ambas cookies.
+- `POST /api/auth/logout`: revoca globalmente tokens del usuario y expira las cookies de sesión.
+- `GET /api/auth/me`: devuelve el usuario autenticado (sesión por cookie o header `Authorization: Bearer`).
+- `GET /api/auth/{provider}/redirect` -> `GET/POST /api/auth/{provider}/callback` -> `POST /api/auth/{provider}/exchange`: flujo OAuth2 PKCE S256 con `state` firmado HMAC-SHA256 y cookie `syseng_oauth_bind`.
+
+### Catálogo y ejecución de código (requiere autenticación en ejecución)
+- `GET /api/courses`, `GET /api/learning-paths`, `GET /api/lessons/{slug}`, `GET /api/leaderboard`
+- `GET /api/languages`: lista los lenguajes disponibles contrastados con el sandbox externo más `pseint` en cliente.
+- `POST /api/code/execute` (protegido por `auth:jwt,sanctum`, cuota diaria y límite de `20` casos de prueba):
+  - Entrada: `{ "language": "python", "code": "print(input())", "testCases": [{ "input": "hola", "expected": "hola" }] }`
+  - Respuestas: `200` con `results`, `503` si el sandbox externo no está disponible, `422` si el lenguaje no está soportado (`bash` bloqueado en servidor) y `429` si se supera la cuota diaria.
+- `GET /api/codelab/stream`: canal SSE autenticado con reconexión (`retry: 15000`) y envío `withCredentials: true`.
+
+---
+
+## 8. Scripts disponibles y suite de pruebas
+
+| Ubicación | Comando | Propósito |
+| --- | --- | --- |
+| `backend/` | `php artisan test` | Suite PHPUnit (usa `backend/phpunit.xml` con PostgreSQL aislado `syseng_academy_test`) |
+| `backend/` | `find app database routes config tests -name "*.php" -print0 \| xargs -0 -n1 php -l` | Verificación de sintaxis PHP |
+| `frontend/` | `bun test src` | Suite de pruebas unitarias del frontend |
+| `frontend/` | `bun run build` | Compilación de producción Angular |
+| `frontend/` | `bun run start` | Servidor de desarrollo con `proxy.conf.json` |
+
+`DatabaseSafetyGuard` impide ejecutar pruebas o comandos destructivos (`migrate:fresh`, `db:wipe`, `db:seed`, `test`) si `APP_ENV` es `local`/`testing` y `DB_HOST` o `DATABASE_URL` apuntan a un host remoto (como Neon).
+
+---
+
+## 9. Despliegue y CI/CD
+
+- **Vercel (`vercel.json`, `frontend/vercel.json`)**: compila con `bun install --frozen-lockfile && bun run build`, publica `frontend/dist/frontend/browser`, aplica CSP estricto sin `unsafe-inline` en scripts y reescribe `/api/*` hacia el servicio Render.
+- **Render (`render.yaml`)**: servicio Docker con `plan: starter`, `preDeployCommand: php artisan migrate --force`, `healthCheckPath: /api/health`, `ENABLE_WORKERS=true`, `LOG_CHANNEL=stderr` y `LOG_LEVEL=warning`.
+- **GitHub Actions (`.github/workflows/ci.yml`)**: ejecuta en cada push/PR las pruebas y build de frontend con Bun, lint PHP + migraciones/seed + `php artisan test` contra PostgreSQL 16 efímero, construcción Docker + smoke test `/api/ping` y escaneo de secretos.
+
+---
+
+## 10. Licencia y autoría
+
+Distribuido bajo licencia MIT. Ver [LICENSE](LICENSE).
+
+Copyright (c) 2026 anthra123x

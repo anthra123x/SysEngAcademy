@@ -1,247 +1,136 @@
-# Manual Técnico de Seguridad, Arquitectura y Resiliencia
-> **SysEng Academy — Plataforma de Formación Técnica en Ingeniería de Sistemas**  
-> *Versión:* 2.0 (Post-Auditoría de Seguridad y Endurecimiento para Producción)  
-> *Fecha de emisión:* Octubre 2026  
+# Manual de Arquitectura y Seguridad — SysEng Academy
+
+**Estado**: Vigente (actualizado en rama `fix/architecture-security-hardening`)  
+**Alcance**: Frontend Angular 22, Proxy Vercel, Backend Laravel 13 en Render (Docker), PostgreSQL (Neon / local), Redis, Sandbox externo y CI/CD.
 
 ---
 
-## Índice
-1. [Visión General de la Arquitectura de Producción](#1-visión-general-de-la-arquitectura-de-producción)
-2. [Vulnerabilidades Críticas Halladas y Patrones Defensivos](#2-vulnerabilidades-críticas-halladas-y-patrones-defensivos)
-   - [2.1 Omisión en la Verificación de Contraseñas y Bypass de Login](#21-omisión-en-la-verificación-de-contraseñas-y-bypass-de-login)
-   - [2.2 Eliminación de Credenciales Hardcodeadas](#22-eliminación-de-credenciales-hardcodeadas)
-   - [2.3 Prevención de Account Takeover en `/auth/sync-session`](#23-prevención-de-account-takeover-en-authsync-session)
-   - [2.4 Control de Acceso Roto (RBAC & IDOR) en Foros y Cursos](#24-control-de-acceso-roto-rbac--idor-en-foros-y-cursos)
-   - [2.5 Protección de Ejecución de Código Local contra RCE](#25-protección-de-ejecución-de-código-local-contra-rce)
-3. [Mecanismos de Resiliencia y Control de Sobrecarga (DoS)](#3-mecanismos-de-resiliencia-y-control-de-sobrecarga-dos)
-   - [3.1 Validación Estricta de Tamaño de Payload (256 KB)](#31-validación-estricta-de-tamaño-de-payload-256-kb)
-   - [3.2 Rate Limiting Híbrido: IP vs. Identidad Criptográfica de Usuario](#32-rate-limiting-híbrido-ip-vs-identidad-criptográfica-de-usuario)
-   - [3.3 Timeouts Activos y Mitigación de Bloqueo en Cascada](#33-timeouts-activos-y-mitigación-de-bloqueo-en-cascada)
-4. [Endurecimiento de Cabeceras HTTP y Política de CORS](#4-endurecimiento-de-cabeceras-http-y-política-de-cors)
-5. [Guía de Pruebas de Carga y Rendimiento (Load Testing)](#5-guía-de-pruebas-de-carga-y-rendimiento-load-testing)
-6. [Hoja de Ruta y Recomendaciones Técnicas a Futuro](#6-hoja-de-ruta-y-recomendaciones-técnicas-a-futuro)
+## 1. Topología real de producción y flujo de datos
 
----
-
-## 1. Visión General de la Arquitectura de Producción
-
-SysEng Academy opera mediante una arquitectura híbrida optimizada para alto rendimiento, baja latencia y costos mínimos de infraestructura:
-
-```
-[ Cliente Web: Angular SPA ]
-        │
-        ├── HTTPS / CORS con Cabeceras OWASP
-        ▼
-[ Gateway Serverless: Vercel Functions (frontend/api/index.ts) ]
-        │
-        ├── 1. Filtro de Payload (Max 256 KB -> HTTP 413)
-        ├── 2. Sliding-Window Limiter (IP / User Hash -> HTTP 429)
-        ├── 3. In-Memory Micro-Cache (TTL 20s - 60s)
-        │
-        ├── Consultas Parameterizadas (SQL Prepared Statements)
-        ▼
-[ Base de Datos: Neon PostgreSQL Serverless (Pooler US-East-2) ]
-        │
-        └── Autenticación Bcrypt / Tokens HMAC-SHA256
+```mermaid
+flowchart LR
+    U[Navegador / SPA Angular 22] -->|HTTPS same-origin /| V[Vercel CDN + Headers CSP]
+    U -->|HTTPS same-origin /api/*| VR[Vercel Rewrite /api/* -> Render]
+    VR -->|HTTPS TLS| N[Render Nginx + PHP-FPM 8.4 + Supervisord]
+    N -->|PDO + SSL require| DB[(Neon PostgreSQL)]
+    N -->|phpredis CACHE_STORE=redis| R[(Redis)]
+    N -->|HTTPS POST/GET| SB[Sandbox Externo Piston / Judge0]
+    N -->|HTTPS API key servidor| OR[OpenRouter AI API]
+    N -->|HTTPS Resend API| RS[Resend Transactional Mail]
+    N -->|OAuth2 Server-to-Server PKCE| OA[Google / GitHub OAuth]
 ```
 
-### Componentes Clave:
-- **Serverless API Gateway (`frontend/api/index.ts`)**: Recibe las peticiones dirigidas a `/api/*`. Implementa la lógica de autenticación, verificación de inscripciones, telemetría de rachas, gestión de cursos y foros.
-- **Neon PostgreSQL**: Base de datos Postgres serverless conectada a través del pooler transaccional (`ep-bitter-fog...pooler...neon.tech`). Las consultas se ejecutan con `@neondatabase/serverless` mediante tagged template literals (`sql`...``), lo que garantiza parametrización nativa y previene inyección SQL.
-- **Backend Secundario Laravel (`backend/`)**: Estructura de módulos de soporte y ejecución de pruebas locales de código para ejercicios de programación.
+- **Frontend (`frontend/`)**: Single Page Application en Angular 22 servida desde Vercel (`https://www.sysengacademy.site`). Los scripts externos en `frontend/public/analytics-init.js` y `frontend/public/sw-register.js` reemplazan a cualquier script inline para permitir un `Content-Security-Policy` estricto.
+- **Mismo origen vía Vercel Rewrite (`vercel.json`)**: Todas las llamadas del navegador hacia `/api/*` se reescriben hacia el backend en Render. Esto elimina problemas de cookies cross-site, simplifica CORS y habilita cookies `HttpOnly` + `SameSite=Lax`.
+- **Backend (`backend/`)**: Monolito modular Laravel 13 ejecutado dentro de Docker (`Nginx` + `PHP-FPM 8.4` + `Supervisord` para queue worker y scheduler) en Render (`plan: starter`).
+- **Base de datos y caché**: PostgreSQL gestionado en Neon en producción (`DB_SSLMODE=require`), con PostgreSQL 16 local/CI aislado para desarrollo y pruebas. Redis (`REDIS_URL`) para caché/rate limiting/locks cuando está configurado.
 
 ---
 
-## 2. Vulnerabilidades Críticas Halladas y Patrones Defensivos
+## 2. Autenticación, sesiones `HttpOnly` y protección CSRF
 
-### 2.1 Omisión en la Verificación de Contraseñas y Bypass de Login
-- **El Problema**:
-  En el controlador de login original existía un fallo lógico severo:
-  ```typescript
-  // CÓDIGO VULNERABLE ANTERIOR:
-  let userRows = await sql`SELECT * FROM users WHERE LOWER(email) = LOWER(${email}) LIMIT 1`;
-  if (!userRows || userRows.length === 0) {
-    return sendJson(res, 401, { message: 'Credenciales inválidas.' });
-  }
-  const dbUser = userRows[0];
-  // ¡No se comprobaba si password coincidía con dbUser.password!
-  const token = generateSecureToken(dbUser.email, dbUser.id, dbUser.role);
-  return sendJson(res, 200, { user: dbUser, token });
-  ```
-  Cualquier persona que ingresara un correo registrado en el sistema obtenía acceso completo con **cualquier contraseña arbitraria**.
-- **La Solución Implementada**:
-  Se introdujo `bcryptjs` con una estrategia dual:
-  1. Si la contraseña en base de datos empieza con `$2y$`, `$2a$` o `$2b$` (hash bcrypt de Laravel/PHP), se valida usando:
-     ```typescript
-     passwordValid = bcrypt.compareSync(password, dbPassword);
+1. **Almacenamiento seguro en navegador**:
+   - Los endpoints `/api/auth/login`, `/api/auth/confirm-registration`, `/api/auth/refresh`, `/api/auth/change-password` y `/api/auth/social/exchange` emiten dos cookies `HttpOnly` (`Secure` en producción, `SameSite=Lax`):
+     - `syseng_token`: JWT HS256 de vida corta (`JWT_TTL=60` minutos) con claims `iss`, `aud`, `typ`, `iat`, `exp`, `sub`, `jti`.
+     - `syseng_refresh`: token opaco de un solo uso (`JWT_REFRESH_TTL=10080` minutos) almacenado como hash en caché y rotado en cada `/api/auth/refresh`.
+   - Ningún JWT ni refresh token se expone en `localStorage`, ni en URL (`?token=`), ni en el cuerpo JSON de respuestas de sesión.
+   - `Authorization: Bearer <jwt>` se mantiene únicamente para compatibilidad con clientes API automatizados y pruebas.
+2. **Revocación global por usuario**:
+   - `AuthTokenService::revokeAllForUser()` registra marca de tiempo con precisión de milisegundos; `JwtGuard` invalida automáticamente tokens emitidos antes de dicha marca (aplicado en `logout`, `changePassword` y `resetPassword`).
+3. **Protección CSRF basada en origen (`EnforceCookieCsrfOrigin`)**:
+   - Todo método mutante (`POST`, `PUT`, `PATCH`, `DELETE`) autenticado mediante cookie `syseng_token` valida `Origin` (o `Referer` si `Origin` está ausente) contra la lista blanca configurada en `CORS_ALLOWED_ORIGINS` / `FRONTEND_URL`. Peticiones con origen no autorizado reciben HTTP `403`.
+4. **Inicialización y renovación en Angular**:
+   - `app.config.ts` ejecuta `AuthService.initializeSession()` vía `provideAppInitializer`.
+   - `authInterceptor` envía `withCredentials: true` (sin headers `Authorization` ni `X-User-Email` desde el navegador) y coordina una única llamada compartida a `/api/auth/refresh` ante respuestas `401`.
+   - Las conexiones SSE (`codelab.service.ts`) y streaming AI (`ai-chat.service.ts`) requieren sesión activa y envían credenciales same-origin (`withCredentials: true` / `credentials: 'include'`).
+
+---
+
+## 3. Flujo OAuth2 endurecido (Google y GitHub)
+
+El frontend inicia el login social exclusivamente llamando a `/api/auth/{provider}/redirect` (nunca expone secretos ni construye `state` manualmente):
+
+1. `SocialAuthService` genera:
+   - `nonce` aleatorio de un solo uso almacenado en caché.
+   - Par PKCE `code_verifier` / `code_challenge` (`S256`).
+   - `state` firmado con HMAC-SHA256 y enlace a cookie `HttpOnly` de navegador (`syseng_oauth_bind`).
+2. Al regresar al backend (`/api/auth/{provider}/callback`), `SocialAuthController`:
+   - Verifica firma HMAC del `state`, caducidad, consumo único del `nonce` en caché y coincidencia con `syseng_oauth_bind`.
+   - Exige correo electrónico verificado por el proveedor antes de vincular automáticamente cuentas existentes y bloquea conflictos de propiedad entre cuentas sociales y usuarios locales.
+3. Redirección limpia al SPA:
+   - El callback no coloca tokens en la URL; emite únicamente un código efímero de un solo uso (`?oauth_code=...`) hacia el frontend.
+   - El popup/vista de callback intercambia el código en `POST /api/auth/social/exchange`, que establece las cookies `HttpOnly` y notifica a la ventana principal mediante `window.postMessage(..., window.location.origin)` verificando `event.origin === window.location.origin` (sin comodín `'*'`).
+
+---
+
+## 4. Ejecución segura de código (Sandbox externo)
+
+Se eliminó por completo la ejecución local de procesos (`proc_open`, filtros regex por palabras clave y rutas locales de sistema) dentro del contenedor API:
+
+1. **`POST /api/code/execute` requiere autenticación (`auth:jwt,sanctum`)** y valida un máximo de `20` casos de prueba por solicitud (`SANDBOX_MAX_TEST_CASES`) más un presupuesto máximo de tiempo por petición.
+2. **Delegación a motor externo (`SandboxExecutorService`)**:
+   - Soporta Piston v2 (`/execute`, `/runtimes`) y Judge0 (`/submissions`, `/languages`) mediante `SANDBOX_ENGINE_PROVIDER`, `SANDBOX_ENGINE_URL` y `SANDBOX_API_KEY`.
+   - Aplica cuota diaria por usuario autenticada y devuelve HTTP `429` al superarla o HTTP `503` si el sandbox externo no está configurado o es inalcanzable.
+   - `GET /api/languages` consulta dinámicamente los runtimes reales del sandbox externo y mantiene `pseint` como soporte interpretado en cliente.
+   - `bash` quedó excluido de `LanguageRegistry` y de ejecución en servidor (el simulador Git/CLI de lecciones se ejecuta localmente en navegador sin tocar el servidor).
+
+---
+
+## 5. Seguridad de plataforma, headers y observabilidad
+
+- **CSP sin `unsafe-inline` en scripts (`vercel.json`, `frontend/vercel.json`, `backend/docker/nginx.conf`)**: restringe `script-src` a `'self'`, bloquea `object-src 'none'`, `frame-ancestors 'none'` y exige `Referrer-Policy: strict-origin-when-cross-origin` y `Permissions-Policy`.
+- **CORS explícito (`backend/config/cors.php`)**: `supports_credentials: true` con orígenes estrictamente listados en `CORS_ALLOWED_ORIGINS` (producción: `https://www.sysengacademy.site` y `https://sysengacademy.site`; `localhost` permitido únicamente en entornos no productivos).
+- **Proxies de confianza (`backend/bootstrap/app.php`)**: reemplazado el comodín `*` por rangos RFC1918 o lista explícita vía `TRUSTED_PROXIES`.
+- **Rate Limiting (`AppServiceProvider`)**:
+  - `auth-login`: límite por correo + IP para mitigar fuerza bruta en autenticación.
+  - `api-user`: límite por ID de usuario autenticado (o IP para rutas anónimas).
+- **Logging y errores**:
+  - `LOG_CHANNEL=stderr` y `LOG_LEVEL=warning` en producción para evitar escritura sin límite en disco efímero y reducir ruido en logs.
+  - Respuestas JSON uniformes en español para errores `403`, `404`, `405` y `429` sin filtrar trazas internas ni detalles sensibles.
+
+---
+
+## 6. Aislamiento de datos, pruebas y CI/CD
+
+- **Guarda de seguridad de base de datos (`DatabaseSafetyGuard`)**:
+  - Bloquea la ejecución de PHPUnit (`APP_ENV=testing`) y de comandos destructivos (`migrate:fresh`, `migrate:reset`, `migrate:rollback`, `db:wipe`, `db:seed`, `test`) si `DB_HOST` o `DATABASE_URL` apuntan a Neon o a un host no local en entornos `local`/`testing`.
+- **Entornos locales separados**:
+  - Desarrollo local: PostgreSQL `127.0.0.1:5432` base `syseng_academy`.
+  - Testing local (`backend/phpunit.xml` con `force="true"`): base `syseng_academy_test`, transacciones `DatabaseTransactions` por prueba sin destruir datos de desarrollo.
+- **CI en GitHub Actions (`.github/workflows/ci.yml`)**:
+  - Frontend: `bun install --frozen-lockfile`, `bun test src`, `bun run build` y escaneo del bundle contra patrones de secretos.
+  - Backend: lint PHP (`php -l`), servicio PostgreSQL 16 efímero, migraciones + seeders + `php artisan test`.
+  - Docker + smoke test de `/api/ping` y escaneo estático global de secretos en el repositorio.
+
+---
+
+## 7. Operación, migraciones y backups en Neon
+
+- **Despliegue en Render (`render.yaml`)**:
+  - `plan: starter` (instancia persistente sin cold-starts ni pérdida de estado en caché local).
+  - `preDeployCommand: php artisan migrate --force` (la aplicación arranca con `RUN_MIGRATIONS_ON_BOOT=false` por defecto para evitar carreras multi-réplica).
+  - `healthCheckPath: /api/health`: valida conectividad real con PostgreSQL (y con Redis si `CACHE_STORE=redis`), devolviendo HTTP `503` si alguna dependencia crítica falla. `/api/ping` queda como endpoint ligero de liveness.
+  - `ENABLE_WORKERS=true`: `supervisord.conf` ejecuta el worker de colas (`run-worker.sh`) y el scheduler (`run-scheduler.sh`).
+- **Procedimiento recomendado de respaldo y restauración en Neon**:
+  1. Mantener habilitado *Point-in-Time Restore (PITR)* / historial de snapshots en el proyecto Neon.
+  2. Antes de migraciones estructurales mayores, crear un *Neon branch* de respaldo o ejecutar un snapshot lógico:
+     ```bash
+     pg_dump "$NEON_DATABASE_URL" --format=custom --no-owner --no-acl -f "backup_$(date +%Y%m%d_%H%M%S).dump"
      ```
-  2. Si la cuenta es legada (almacenada temporalmente en texto plano durante migraciones tempranas), se compara usando `timingSafeEqual` para evitar ataques de temporización, y **se migra automáticamente a bcrypt en la misma petición**:
-     ```typescript
-     if (needsHashUpgrade) {
-       const secureHash = bcrypt.hashSync(password, 10);
-       await sql`UPDATE users SET password = ${secureHash}, updated_at = NOW() WHERE id = ${dbUser.id}`;
-     }
+  3. Para restaurar en una rama de verificación previa antes de promover:
+     ```bash
+     pg_restore --dbname="$NEON_RECOVERY_BRANCH_URL" --clean --if-exists --no-owner --no-acl backup_YYYYMMDD_HHMMSS.dump
      ```
-- **Lección clave**: Nunca des por sentada la presencia de un check de contraseña en endpoints que han sido refactorizados o sincronizados rápidamente. Cada flujo de autenticación debe estar cubierto por pruebas unitarias de login fallido.
 
 ---
 
-### 2.2 Eliminación de Credenciales Hardcodeadas
-- **El Problema**:
-  Existía una excepción codificada directamente en el código para permitir el acceso rápido del docente:
-  ```typescript
-  // CÓDIGO VULNERABLE ANTERIOR:
-  if (email === 'andrescamilomartinez330@gmail.com' && password === 'kimetsunoyaiBa1') { ... }
-  ```
-  Esto violaba el principio de seguridad OWASP A07 (CWE-798: Uso de credenciales hardcodeadas) y dejaba contraseñas expuestas en repositorios de Git y en el bundle compilado.
-- **La Solución Implementada**:
-  Se eliminó la bifurcación. El docente ahora se autentica normalmente contra su registro en la base de datos de Neon usando su hash bcrypt estándar.
+## 8. Procedimiento obligatorio de rotación de secretos
 
----
+Ningún secreto real debe versionarse en el repositorio ni embeberse en código cliente. Si una credencial estuvo expuesta en historial de Git o código previo, rotar en el panel correspondiente antes de desplegar a producción:
 
-### 2.3 Prevención de Account Takeover en `/auth/sync-session`
-- **El Problema**:
-  El endpoint `/auth/sync-session` fue diseñado originalmente para sincronizar perfiles locales con la base de datos PostgreSQL, pero permitía que cualquier cliente enviara `{ "email": "victima@correo.com" }` y recibiera un token de sesión válido a nombre de esa víctima sin requerir contraseña ni token previo.
-- **La Solución Implementada**:
-  Se estableció una regla estricta de autorización:
-  1. Si la petición incluye una cabecera `Authorization: Bearer <token>`, se valida que el token pertenezca al mismo usuario (`caller.id === u.id`).
-  2. Si no viene token, se exige obligatoriamente la contraseña legítima y se valida con `bcrypt.compareSync`.
-  3. Si ninguna de las dos condiciones se cumple, el servidor responde con `HTTP 401 Unauthorized`.
-
----
-
-### 2.4 Control de Acceso Roto (RBAC & IDOR) en Foros y Cursos
-- **El Problema**:
-  1. En el foro de cursos, cualquier visitante anónimo podía hacer `POST /api/forum/replies/:id/solution` y marcar respuestas como solución definitiva de preguntas ajenas.
-  2. En compras de cursos, un atacante podía intentar invocar `POST /api/enrollments` enviando directamente el ID de un curso de pago.
-- **La Solución Implementada**:
-  - **RBAC en Foros**:
-    ```typescript
-    const isPostAuthor = Number(repRows[0].post_author_id) === Number(user.id);
-    const isTeacher = user.role === 'admin' || user.role === 'instructor';
-    if (!isPostAuthor && !isTeacher) {
-      return sendJson(res, 403, { error: 'forbidden', message: 'Solo el autor o docente pueden marcar solución.' });
-    }
-    ```
-  - **Protección Criptográfica en Compras (HMAC-SHA256)**:
-    Los cursos de pago no admiten inscripción directa sin un `checkout_token` firmado criptográficamente con `APP_SECRET`:
-    ```typescript
-    function verifyCheckoutToken(token, userId, courseId): boolean {
-      // Verifica userId, courseId, expiración (1 hora) y firma con timingSafeEqual
-    }
-    ```
-
----
-
-### 2.5 Protección de Ejecución de Código Local contra RCE
-- **El Problema**:
-  En [`CodeExecutionController.php`](file:///home/omicron/Documentos/ariscourse/backend/app/Http/Controllers/Api/CodeExecutionController.php), el código enviado por estudiantes en Python, PHP, JS o C era ejecutado localmente mediante `proc_open` sin capas de contención del sistema de archivos.
-- **La Solución Implementada**:
-  Se añadió el método heurístico `detectSecurityRisk()` que analiza el código antes de la invocación y bloquea:
-  - En Python: llamadas a `os.*`, `subprocess.*`, `shutil.*`, `socket.*`, `__import__`, `eval()`, accesos a `/etc/` o `/root/`.
-  - En PHP: funciones `exec`, `shell_exec`, `system`, `passthru`, `proc_open`, `unlink`, `rmdir`.
-  - En JavaScript: llamadas a `child_process`, `process.exit`, `cluster`, `fs.unlink`.
-  - En C/C++: `#include <sys/socket.h>`, `system()`, `fork()`, `execve()`.
-  Si se detecta alguna de estas firmas, el servidor bloquea la solicitud con `HTTP 403 Forbidden`.
-
----
-
-## 3. Mecanismos de Resiliencia y Control de Sobrecarga (DoS)
-
-### 3.1 Validación Estricta de Tamaño de Payload (256 KB)
-- **Riesgo**: En arquitecturas serverless como Vercel/AWS Lambda, las funciones tienen un límite de memoria asignado (usualmente 128 MB a 1024 MB). Un atacante que transmita un cuerpo de petición de 50 MB puede provocar un fallo por falta de memoria (Out-Of-Memory) que tumbe la instancia.
-- **Mecanismo de Doble Capa Implementado**:
-  1. **Capa 1 (Cabecera Content-Length)**: Se inspecciona antes de iniciar la lectura. Si `Content-Length > 262,144 bytes`, se retorna inmediatamente `HTTP 413 Payload Too Large`.
-  2. **Capa 2 (Acumulación en Stream)**: Si el cliente omite `Content-Length` o usa `Transfer-Encoding: chunked`, `getBody()` cuenta los bytes recibidos en cada evento `req.on('data')`. Si supera 256 KB, destruye la conexión (`req.destroy()`) y lanza `PayloadTooLargeError`.
-
-### 3.2 Rate Limiting Híbrido: IP vs. Identidad Criptográfica de Usuario
-- **El Problema del Rate Limiting tradicional por IP**:
-  En instituciones educativas o redes móviles (CGNAT), cientos de estudiantes comparten la misma dirección IP pública. Un límite por IP estricto bloquearía a usuarios legítimos involuntariamente. Al mismo tiempo, un atacante con una botnet o proxies rotativos puede evadir un filtro basado únicamente en IP.
-- **Solución: Particionamiento Híbrido de Cuota**:
-  ```typescript
-  function getClientIdentifier(req: any): string {
-    const authHeader = req.headers?.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const raw = authHeader.slice(7).trim();
-      // Hash SHA-256 truncado del token para identificar al usuario sin almacenar el token en memoria
-      return 'usr_' + createHmac('sha256', APP_SECRET).update(raw).digest('hex').slice(0, 16);
-    }
-    return getClientIp(req);
-  }
-  ```
-  - **Usuarios Autenticados**: Su cuota está vinculada a su identidad criptográfica (`usr_xxxx`). Aunque 50 estudiantes estén en la misma red Wi-Fi, cada uno tiene su propio contador independiente.
-  - **Usuarios Anónimos**: Su cuota está vinculada a su IP pública (`127.0.0.1` o `x-forwarded-for`).
-
-- **Cabeceras Estándar IETF Inyectadas**:
-  - `X-RateLimit-Limit`: Cuota máxima permitida en la ventana.
-  - `X-RateLimit-Remaining`: Peticiones restantes antes del bloqueo.
-  - `X-RateLimit-Reset`: Segundos restantes para el reinicio de la ventana.
-  - `Retry-After`: Enviada en respuestas `HTTP 429` indicando cuándo volver a intentar.
-
-### 3.3 Timeouts Activos y Mitigación de Bloqueo en Cascada
-En la integración con el modelo de inteligencia artificial (`/api/ai/ask` hacia OpenRouter):
-- Se incorporó `signal: AbortSignal.timeout(8000)`. Si la API de OpenAI/OpenRouter experimenta lentitud o congestión, la petición se cancela limpiamente a los 8 segundos, respondiendo con un mensaje amigable y evitando que la lambda de Vercel consuma su tiempo máximo de ejecución de 10-15 segundos.
-
----
-
-## 4. Endurecimiento de Cabeceras HTTP y Política de CORS
-
-Todas las respuestas del API gateway incluyen las siguientes directivas de seguridad OWASP:
-
-| Cabecera | Valor | Propósito Defensivo |
-| :--- | :--- | :--- |
-| **`X-Content-Type-Options`** | `nosniff` | Impide que el navegador intente "adivinar" el tipo MIME del contenido, mitigando ataques de ejecución de scripts enmascarados como imágenes o texto. |
-| **`X-Frame-Options`** | `DENY` | Evita que la plataforma sea embebida dentro de un `<iframe>` o `<frame>` en sitios externos, neutralizando ataques de Clickjacking. |
-| **`Strict-Transport-Security`** | `max-age=31536000; includeSubDomains; preload` | Fuerza a los navegadores a comunicarse exclusivamente mediante HTTPS durante un año, previniendo ataques de tipo Man-in-the-Middle (SSL Stripping). |
-| **`Referrer-Policy`** | `strict-origin-when-cross-origin` | Protege la privacidad de las URLs de navegación al enviar solo el origen en solicitudes hacia otros dominios. |
-| **`Permissions-Policy`** | `camera=(), microphone=(), geolocation=()` | Desactiva hardware sensible (cámara, micrófono, GPS) en el contexto de la API. |
-
-### Política de CORS Dinámica:
-En lugar de permitir `*` con credenciales (lo cual está prohibido por los navegadores modernos y expone información sensible), el sistema evalúa el origen de la petición:
-- Si el origen pertenece a dominios autorizados (`sysengacademy.dev`, `frontend-nine-rho-xxvp7yeoqa.vercel.app`, `localhost:4200`), se refleja el origen exacto y se permite `Access-Control-Allow-Credentials: true`.
-- Si la petición proviene de un script público o herramienta externa (cURL, Postman), se permite acceso genérico sin credenciales.
-
----
-
-## 5. Guía de Pruebas de Carga y Rendimiento (Load Testing)
-
-Se han implementado tres herramientas de testing en el directorio [`load-tests/`](file:///home/omicron/Documentos/ariscourse/load-tests):
-
-### Herramienta 1: Runner Nativo en TypeScript / Bun (Sin dependencias externas)
-Ubicación: [`load-tests/run-stress-test.ts`](file:///home/omicron/Documentos/ariscourse/load-tests/run-stress-test.ts)
-```bash
-# Sintaxis: bun run load-tests/run-stress-test.ts [URL_OBJETIVO] [TOTAL_PETICIONES] [CONCURRENCIA]
-bun run load-tests/run-stress-test.ts https://frontend-nine-rho-xxvp7yeoqa.vercel.app/api 100 20
-```
-- **Salida**: Genera un reporte formateado en terminal con la latencia mínima, promedio, percentiles (p50, p90, p95, p99), throughput en req/seg y auditoría de cabeceras en vivo.
-
-### Herramienta 2: Script k6 para Integración Continua (CI/CD)
-Ubicación: [`load-tests/k6-stress-test.js`](file:///home/omicron/Documentos/ariscourse/load-tests/k6-stress-test.js)
-```bash
-k6 run -e TARGET_URL=https://frontend-nine-rho-xxvp7yeoqa.vercel.app/api load-tests/k6-stress-test.js
-```
-- **Escenarios**: Calentamiento (2 a 15 VUs en 15s), carga sostenida (35 VUs en 30s) y pico de estrés (50 VUs).
-
-### Herramienta 3: Configuración Declarativa para Artillery
-Ubicación: [`load-tests/artillery-config.yml`](file:///home/omicron/Documentos/ariscourse/load-tests/artillery-config.yml)
-```bash
-npx -y artillery run load-tests/artillery-config.yml
-```
-
-### Cómo Interpretar los Percentiles de Latencia:
-- **p50 (Mediana)**: La experiencia típica del usuario. En SysEng Academy se sitúa entre **160 ms y 260 ms**.
-- **p90 / p95**: La latencia en condiciones de alta carga o cuando la base de datos atiende consultas complejas sin caché. Debe mantenerse inferior a **800 ms - 1000 ms**.
-- **p99**: Los peores casos (cold starts de serverless lambdas o ráfagas concurrentes). No debe superar los **1500 ms**.
-
----
-
-## 6. Hoja de Ruta y Recomendaciones Técnicas a Futuro
-
-Para cuando la plataforma continúe escalando en usuarios activos:
-
-1. **Aislamiento en Contenedores para el Ejecutor de Código (`backend/`)**:
-   - Aunque `detectSecurityRisk` bloquea los comandos más comunes, si el backend Laravel llega a ejecutarse en un VPS público, se recomienda utilizar un sandbox como **Piston**, **nsjail** o contenedores Docker efímeros sin acceso a red ni privilegios de root (`--network none --memory 128m --cpus 0.5`).
-2. **Rate Limiting Distribuido con Upstash Redis**:
-   - Actualmente el rate limiter funciona en memoria de la instancia serverless (`Map`). Esto es excelente para mitigar ráfagas locales sin costo. Cuando el tráfico crezca a miles de usuarios simultáneos distribuidos en múltiples nodos de Edge, se puede conectar un store distribuido como **Upstash Redis** para compartir los contadores globalmente entre todas las regiones de Vercel.
-3. **Rotación de Secretos de Producción**:
-   - Mantener variables de entorno (`APP_SECRET`, `JWT_SECRET`, `AI_API_KEY`) exclusivamente en el panel de Vercel y renovarlas periódicamente.
+1. **Resend (`RESEND_API_KEY`)**: revocar la clave anterior en Resend Dashboard -> API Keys, generar una nueva con permisos de envío sobre `sysengacademy.site` y cargarla en Render.
+2. **OpenRouter (`AI_API_KEY`)**: revocar la clave anterior en OpenRouter -> Keys (anteriormente expuesta en código cliente), crear una nueva clave exclusivamente del lado servidor con límite de gasto mensual y actualizarla en Render.
+3. **Contraseña administrativa (`SEED_ADMIN_PASSWORD` / usuario administrador en Neon)**: rotar inmediatamente la contraseña del usuario administrador existente en producción mediante flujo autenticado de cambio de contraseña o comando administrativo seguro y eliminar cualquier valor literal en `.env` compartidos.
+4. **Llaves de aplicación (`APP_KEY`, `JWT_SECRET`)**: rotar en Render cuando se requiera invalidar todas las sesiones y cookies previas (`php artisan key:generate --show` y clave aleatoria de 64 bytes hex/base64 para `JWT_SECRET`).
+5. **OAuth (`GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_SECRET`)**: regenerar en GitHub Developer Settings y Google Cloud Console; verificar que los Redirect URIs apunten únicamente a `https://www.sysengacademy.site/api/auth/{provider}/callback`.
+6. **Sandbox y Redis (`SANDBOX_API_KEY`, `REDIS_URL`)**: configurar credenciales dedicadas en Render según el proveedor desplegado.
