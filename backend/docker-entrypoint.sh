@@ -15,6 +15,10 @@ if [ "$APP_ENV" = "production" ]; then
     php artisan view:cache || true
 fi
 
+# Asegurar permisos correctos para workers php-fpm (www-data)
+chown -R www-data:www-data storage bootstrap/cache
+chmod -R 775 storage bootstrap/cache
+
 if [ "${RUN_MIGRATIONS_ON_BOOT:-false}" = "true" ]; then
     echo "Ejecutando migraciones de base de datos..."
     php artisan migrate --force

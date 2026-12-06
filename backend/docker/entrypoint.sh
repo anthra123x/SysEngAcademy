@@ -8,7 +8,6 @@ echo "Configurando puerto Nginx en $PORT..."
 sed -i "s/PORT_PLACEHOLDER/$PORT/g" /etc/nginx/http.d/default.conf
 
 mkdir -p storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache
-chmod -R 775 storage bootstrap/cache
 
 if [ "$APP_ENV" = "production" ]; then
     echo "Optimizando configuración, rutas y vistas..."
@@ -16,6 +15,10 @@ if [ "$APP_ENV" = "production" ]; then
     php artisan route:cache
     php artisan view:cache
 fi
+
+# php-fpm ejecuta workers bajo www-data; asegurar permisos después de cachear como root
+chown -R www-data:www-data storage bootstrap/cache
+chmod -R 775 storage bootstrap/cache
 
 # Las migraciones en despliegue deben ejecutarse en preDeployCommand / release phase.
 # Solo se ejecutan en arranque si se habilita explícitamente RUN_MIGRATIONS_ON_BOOT=true.
