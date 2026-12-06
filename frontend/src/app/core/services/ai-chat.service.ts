@@ -50,15 +50,14 @@ export class AiChatService {
    * servidor; la Promise resuelve con el texto completo al terminar.
    */
   streamMessage(conversationId: number, content: string, onDelta: (delta: string) => void): Promise<string> {
-    const token = this.auth.getToken();
-    const url   = `${this.api.baseUrl}/ai/conversations/${conversationId}/stream`;
+    const url = `${this.api.baseUrl}/ai/conversations/${conversationId}/stream`;
 
     return fetch(url, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'text/event-stream',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ content }),
     }).then(async (res) => {

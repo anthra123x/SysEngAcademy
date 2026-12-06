@@ -1,5 +1,6 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import { NotificationService } from '../../core/services/notification.service';
 import { Observable, of } from 'rxjs';
 import { catchError, map, tap } from 'rxjs/operators';
@@ -340,7 +341,9 @@ fn tokenize(source: &str) -> Vec<Token> {
 @Injectable({ providedIn: 'root' })
 export class CodelabService {
   private readonly api = inject(ApiService);
+  private readonly auth = inject(AuthService);
   private readonly notificationSvc = inject(NotificationService);
+  private eventSource: EventSource | null = null;
   private readonly STORAGE_KEY = 'syseng_codelab_challenges_v4';
 
   // Signals for state
@@ -450,12 +453,21 @@ export class CodelabService {
   });
 
   constructor() {
-    this.fetchChallengesFromApi();
-    this.fetchLiveStats();
-    this.initLiveSync();
+    if (this.auth.isAuthenticated()) {
+      this.fetchChallengesFromApi();
+      this.fetchLiveStats();
+      this.initLiveSync();
+    } else if (typeof window !== 'undefined') {
+      window.addEventListener('syseng-auth-login', () => {
+        this.fetchChallengesFromApi();
+        this.fetchLiveStats();
+        this.initLiveSync();
+      }, { once: true });
+    }
   }
 
   fetchLiveStats(): void {
+    if (!this.auth.isAuthenticated()) return;
     this.api.get<CodelabStats>('/codelab/stats').subscribe({
       next: s => {
         if (s) {
@@ -467,6 +479,7 @@ export class CodelabService {
   }
 
   fetchChallengesFromApi(): void {
+    if (!this.auth.isAuthenticated()) return;
     this.api.get<{ challenges: Challenge[]; stats?: CodelabStats }>('/codelab/challenges')
       .subscribe({
         next: res => {
@@ -485,26 +498,29 @@ export class CodelabService {
   }
 
   private initLiveSync(): void {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !this.auth.isAuthenticated() || this.eventSource) return;
 
-    // Periodic live sync polling (every 10 seconds) for real-time telemetry
+    // Periodic live sync polling (every 15 seconds) como respaldo si SSE se desconecta
     setInterval(() => {
-      this.fetchLiveStats();
-    }, 10000);
+      if (this.auth.isAuthenticated()) {
+        this.fetchLiveStats();
+      }
+    }, 15000);
 
-    // Live Server-Sent Events (SSE) connection
+    // Live Server-Sent Events (SSE) autenticado mediante cookie HttpOnly (withCredentials)
     try {
-      const eventSource = new EventSource('/api/codelab/stream');
-      eventSource.onmessage = (event) => {
+      this.eventSource = new EventSource(`${this.api.baseUrl}/codelab/stream`, { withCredentials: true });
+      this.eventSource.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
-          if (data && (data.podium || data.solvedToday)) {
+          if (data && (data.podium || data.solvedToday !== undefined)) {
             this.stats.set(data);
           }
         } catch {}
       };
-      eventSource.onerror = () => {
-        eventSource.close();
+      this.eventSource.onerror = () => {
+        this.eventSource?.close();
+        this.eventSource = null;
       };
     } catch {}
   }

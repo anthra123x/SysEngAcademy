@@ -1,7 +1,8 @@
 import { Injectable, inject } from '@angular/core';
-import { Observable, of } from 'rxjs';
+import { Observable, of, throwError } from 'rxjs';
 import { catchError } from 'rxjs/operators';
 import { ApiService } from './api.service';
+import { AuthService } from './auth.service';
 import { runPseint } from './interpreters/pseint-interpreter';
 import {
   EDITOR_LANGUAGES,
@@ -130,6 +131,7 @@ export function matchesOutput(actual: string, expected: string): boolean {
 @Injectable({ providedIn: 'root' })
 export class CodeExecutionService {
   private api = inject(ApiService);
+  private auth = inject(AuthService);
 
   getLanguages(): SupportedLanguage[] {
     return SUPPORTED_LANGUAGES;
@@ -175,20 +177,30 @@ export class CodeExecutionService {
       });
     }
 
-    // 2. Si el backend está disponible (local o nube configurada), usar el sandbox seguro de backend
+    // 2. Prácticas de Git/Shell se simulan localmente en el navegador (el backend no ejecuta bash)
+    if (normLang === 'bash') {
+      return of(this.runOfflineSimulation(normLang, code, tests));
+    }
+
+    // 3. JavaScript/TypeScript puede ejecutarse de forma segura en cliente si no hay sesión activa
+    if ((normLang === 'javascript' || normLang === 'typescript') && !this.auth.isAuthenticated()) {
+      return of(this.runBrowserJs(code, stdin, tests));
+    }
+
+    // 4. Ejecución remota en sandbox aislado autenticado
     return this.api.post<CodeExecutionResponse>('/code/execute', {
       language: normLang,
       code,
       stdin,
       tests,
     }).pipe(
-      catchError(() => {
-        // Fallback en navegador para producción / offline
+      catchError(err => {
         if (normLang === 'javascript' || normLang === 'typescript') {
-          return of(this.runBrowserJs(code, stdin, tests));
+          if (err?.status === 503 || err?.status === 0) {
+            return of(this.runBrowserJs(code, stdin, tests));
+          }
         }
-
-        return of(this.runOfflineSimulation(normLang, code, tests));
+        return throwError(() => err);
       })
     );
   }

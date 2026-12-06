@@ -1,36 +1,27 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, inject, isDevMode } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
-import { Observable } from 'rxjs';
-import { timeout } from 'rxjs/operators';
+import { Observable, timer } from 'rxjs';
+import { retry, timeout } from 'rxjs/operators';
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
   readonly baseUrl = this.resolveBaseUrl();
-  readonly isStandalone = this.checkIsStandalone();
+  readonly isStandalone = false;
   private http = inject(HttpClient);
 
   private resolveBaseUrl(): string {
-    if (typeof window !== 'undefined') {
-      const custom = (window as any).__API_URL__ || localStorage.getItem('syseng_api_url');
-      if (custom) return custom;
-      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      if (!isLocal) {
-        return '/api';
+    if (typeof window !== 'undefined' && isDevMode()) {
+      const host = window.location.hostname;
+      const port = window.location.port;
+      if ((host === 'localhost' || host === '127.0.0.1') && port !== '4200') {
+        return 'http://localhost:8000/api';
       }
     }
-    return 'http://localhost:8000/api';
+
+    return '/api';
   }
 
-  private checkIsStandalone(): boolean {
-    if (typeof window !== 'undefined') {
-      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const custom = (window as any).__API_URL__ || localStorage.getItem('syseng_api_url');
-      return !isLocal && !custom;
-    }
-    return false;
-  }
-
-  get<T>(path: string, params?: Record<string, unknown>, timeoutMs: number = 20000): Observable<T> {
+  get<T>(path: string, params?: Record<string, unknown>, timeoutMs: number = 30000): Observable<T> {
     let httpParams = new HttpParams();
     if (params) {
       Object.entries(params).forEach(([k, v]) => {
@@ -39,31 +30,42 @@ export class ApiService {
         }
       });
     }
-    return this.http.get<T>(`${this.baseUrl}${path}`, { params: httpParams }).pipe(
+    return this.http.get<T>(`${this.baseUrl}${path}`, {
+      params: httpParams,
+      withCredentials: true,
+    }).pipe(
+      timeout(timeoutMs),
+      retry({
+        count: 1,
+        delay: (err) => {
+          const transient = err?.name === 'TimeoutError' || err?.status === 502 || err?.status === 504;
+          if (!transient) throw err;
+          return timer(1200);
+        },
+      })
+    );
+  }
+
+  post<T>(path: string, body?: unknown, timeoutMs: number = 35000): Observable<T> {
+    return this.http.post<T>(`${this.baseUrl}${path}`, body, { withCredentials: true }).pipe(
       timeout(timeoutMs)
     );
   }
 
-  post<T>(path: string, body?: unknown, timeoutMs: number = 25000): Observable<T> {
-    return this.http.post<T>(`${this.baseUrl}${path}`, body).pipe(
+  put<T>(path: string, body?: unknown, timeoutMs: number = 30000): Observable<T> {
+    return this.http.put<T>(`${this.baseUrl}${path}`, body, { withCredentials: true }).pipe(
       timeout(timeoutMs)
     );
   }
 
-  put<T>(path: string, body?: unknown, timeoutMs: number = 20000): Observable<T> {
-    return this.http.put<T>(`${this.baseUrl}${path}`, body).pipe(
+  patch<T>(path: string, body?: unknown, timeoutMs: number = 30000): Observable<T> {
+    return this.http.patch<T>(`${this.baseUrl}${path}`, body, { withCredentials: true }).pipe(
       timeout(timeoutMs)
     );
   }
 
-  patch<T>(path: string, body?: unknown, timeoutMs: number = 20000): Observable<T> {
-    return this.http.patch<T>(`${this.baseUrl}${path}`, body).pipe(
-      timeout(timeoutMs)
-    );
-  }
-
-  delete<T>(path: string, timeoutMs: number = 20000): Observable<T> {
-    return this.http.delete<T>(`${this.baseUrl}${path}`).pipe(
+  delete<T>(path: string, timeoutMs: number = 30000): Observable<T> {
+    return this.http.delete<T>(`${this.baseUrl}${path}`, { withCredentials: true }).pipe(
       timeout(timeoutMs)
     );
   }
