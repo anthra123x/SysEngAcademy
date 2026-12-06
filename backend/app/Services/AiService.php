@@ -276,10 +276,17 @@ class AiService
      */
     public function streamChat(AiConversation $conversation, string $userMessage, callable $onDelta, callable $onError): string
     {
+        $apiKey = (string) config('ai.api_key', '');
+        if ($apiKey === '') {
+            $onError('OpenRouter API key not configured');
+
+            return $this->placeholder();
+        }
+
         $messages = $this->buildMessageHistory($conversation, $userMessage);
 
         $response = Http::withHeaders([
-            'Authorization' => 'Bearer '.config('ai.api_key'),
+            'Authorization' => 'Bearer '.$apiKey,
             'X-Title' => 'SysEng Academy',
             'HTTP-Referer' => config('app.url', 'http://localhost:4200'),
         ])->withOptions(['stream' => true, 'timeout' => 300])->post('https://openrouter.ai/api/v1/chat/completions', [

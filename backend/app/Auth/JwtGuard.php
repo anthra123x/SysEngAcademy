@@ -3,6 +3,7 @@
 namespace App\Auth;
 
 use App\Models\User;
+use App\Services\AuthTokenService;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 use Illuminate\Auth\GuardHelpers;
@@ -14,11 +15,10 @@ use Illuminate\Support\Facades\Cache;
 /**
  * Guard de autenticación stateless basada en JWT (HS256).
  *
- * Ventajas frente a tokens en BD (Sanctum):
- *  - No consulta personal_access_tokens por petición: clave para entornos
- *    con bases de datos frías/lentas (Neon) donde cada query paga arranque.
- *  - El usuario se resuelve con cache-aside (5 min) para no pegar a BD
- *    salvo la primera vez tras emitir el token.
+ * Acepta el JWT tanto desde cookie HttpOnly (`syseng_token`) como desde
+ * cabecera `Authorization: Bearer` (clientes API / pruebas), validando
+ * firma, expiración, issuer (`iss`), audience (`aud`), blacklist individual
+ * (`jti`) y revocación global por usuario (`jwt.revoked_before.{sub}`).
  */
 class JwtGuard implements Guard
 {
@@ -30,6 +30,8 @@ class JwtGuard implements Guard
 
     protected ?object $payload = null;
 
+    protected bool $resolvedFromCookie = false;
+
     public function __construct(UserProvider $provider, Request $request)
     {
         $this->provider = $provider;
@@ -38,11 +40,6 @@ class JwtGuard implements Guard
 
     /**
      * Guard stateless: el token se revalida en CADA llamada.
-     *
-     * No se puede confiar en $this->user entre requests: en workers
-     * persistentes (test suite, Octane, RoadRunner) el mismo proceso
-     * atiende varios requests y un usuario cacheado en instancia haría
-     * que un token revocado (blacklist tras logout) siguiera pasando.
      */
     public function user()
     {
@@ -54,10 +51,6 @@ class JwtGuard implements Guard
 
         $this->token = $token;
 
-        // Cache-aside del perfil como ARRAY plano (el file cache no
-        // deserializa objetos Eloquent) + hidratación sin consultar BD.
-        // El cache por clave sub evita repetir la query dentro del mismo
-        // request; la validez del token NO depende de esta caché.
         $data = Cache::remember("jwt.user.{$this->payload->sub}", 300, function () {
             return User::find($this->payload->sub)?->getAttributes();
         });
@@ -67,9 +60,6 @@ class JwtGuard implements Guard
             : null;
     }
 
-    /**
-     * Devuelve el token JWT actual (null si no hay/ no es válido).
-     */
     public function token(): ?string
     {
         $this->user();
@@ -77,17 +67,44 @@ class JwtGuard implements Guard
         return $this->token;
     }
 
+    /**
+     * Extrae el JWT crudo para operaciones como blacklist en logout,
+     * incluso si fue emitido con expiración reciente.
+     */
+    public function rawToken(): ?string
+    {
+        return $this->getTokenForRequest();
+    }
+
+    public function authenticatedViaCookie(): bool
+    {
+        $this->getTokenForRequest();
+
+        return $this->resolvedFromCookie;
+    }
+
     public function validate(array $credentials = []): bool
     {
-        return false; // la emisión real ocurre en AuthController::login
+        return false;
     }
 
     protected function getTokenForRequest(): ?string
     {
-        $header = $this->request->header('Authorization', '');
+        $this->resolvedFromCookie = false;
 
+        $header = $this->request->header('Authorization', '');
         if (preg_match('/Bearer\s+(.+)$/i', $header, $matches)) {
-            return $matches[1];
+            $bearer = trim($matches[1]);
+            if ($bearer !== '') {
+                return $bearer;
+            }
+        }
+
+        $cookieToken = $this->request->cookies->get(AuthTokenService::accessCookieName());
+        if (is_string($cookieToken) && trim($cookieToken) !== '') {
+            $this->resolvedFromCookie = true;
+
+            return trim($cookieToken);
         }
 
         return null;
@@ -104,7 +121,11 @@ class JwtGuard implements Guard
 
     protected function isValid(?object $payload): bool
     {
-        if (! $payload || ! isset($payload->sub, $payload->exp, $payload->jti)) {
+        if (! $payload || ! isset($payload->sub, $payload->exp, $payload->jti, $payload->iat, $payload->iss, $payload->aud)) {
+            return false;
+        }
+
+        if (($payload->typ ?? 'access') !== 'access') {
             return false;
         }
 
@@ -112,9 +133,26 @@ class JwtGuard implements Guard
             return false;
         }
 
-        // Blacklist tras logout
+        if (rtrim((string) $payload->iss, '/') !== AuthTokenService::issuer()) {
+            return false;
+        }
+
+        if ((string) $payload->aud !== AuthTokenService::audience()) {
+            return false;
+        }
+
+        // Blacklist individual tras logout
         if (Cache::has("jwt.blacklist.{$payload->jti}")) {
             return false;
+        }
+
+        // Revocación global tras cambio/restablecimiento de contraseña o cierre global
+        $revokedBeforeMs = Cache::get("jwt.revoked_before_ms.{$payload->sub}");
+        if (is_numeric($revokedBeforeMs)) {
+            $tokenIatMs = isset($payload->iat_ms) ? (int) $payload->iat_ms : ((int) $payload->iat * 1000);
+            if ($tokenIatMs <= (int) $revokedBeforeMs) {
+                return false;
+            }
         }
 
         $this->payload = $payload;
@@ -124,6 +162,6 @@ class JwtGuard implements Guard
 
     protected function secret(): string
     {
-        return config('auth.jwt_secret') ?: (string) config('app.key');
+        return AuthTokenService::secret();
     }
 }

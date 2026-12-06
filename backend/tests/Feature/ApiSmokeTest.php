@@ -55,7 +55,7 @@ class ApiSmokeTest extends TestCase
         $this->getJson('/api/ai/conversations')->assertUnauthorized();
     }
 
-    public function test_login_devuelve_token_y_usuario(): void
+    public function test_login_establece_cookies_httponly_y_usuario(): void
     {
         $response = $this->postJson('/api/auth/login', [
             'email' => 'estudiante@sysengacademy.dev',
@@ -63,11 +63,15 @@ class ApiSmokeTest extends TestCase
         ]);
 
         $response->assertOk()
-            ->assertJsonStructure(['token', 'user' => ['id', 'email', 'role']])
-            ->assertJsonPath('user.email', 'estudiante@sysengacademy.dev');
+            ->assertJsonMissingPath('token')
+            ->assertJsonStructure(['authenticated', 'user' => ['id', 'email', 'role']])
+            ->assertJsonPath('authenticated', true)
+            ->assertJsonPath('user.email', 'estudiante@sysengacademy.dev')
+            ->assertCookie('syseng_token')
+            ->assertCookie('syseng_refresh');
     }
 
-    public function test_registro_crea_usuario_y_token(): void
+    public function test_registro_crea_usuario_y_emite_cookies_httponly(): void
     {
         $email = 'nuevo'.uniqid().'@sysengacademy.dev';
 
@@ -82,7 +86,7 @@ class ApiSmokeTest extends TestCase
         $response->assertOk()
             ->assertJsonPath('requires_verification', true);
 
-        // 2. Paso 2: Confirmar código de activación y emitir token
+        // 2. Paso 2: Confirmar código de activación y emitir cookies HttpOnly
         $code = \Illuminate\Support\Facades\Cache::get("email_verify_code_" . strtolower($email));
         $confirm = $this->postJson('/api/auth/register/confirm', [
             'email' => $email,
@@ -90,8 +94,12 @@ class ApiSmokeTest extends TestCase
         ]);
 
         $confirm->assertCreated()
-            ->assertJsonStructure(['token', 'user' => ['id', 'email', 'role']])
-            ->assertJsonPath('user.role', 'student');
+            ->assertJsonMissingPath('token')
+            ->assertJsonStructure(['authenticated', 'user' => ['id', 'email', 'role']])
+            ->assertJsonPath('authenticated', true)
+            ->assertJsonPath('user.role', 'student')
+            ->assertCookie('syseng_token')
+            ->assertCookie('syseng_refresh');
 
         $this->assertDatabaseHas('users', ['email' => $email]);
     }
@@ -131,20 +139,27 @@ class ApiSmokeTest extends TestCase
             'password' => 'estudiante1234',
         ])->assertOk();
 
-        $token = $login->json('token');
+        $accessCookie = $login->getCookie('syseng_token', false);
+        $this->assertNotNull($accessCookie);
+        $this->assertTrue($accessCookie->isHttpOnly());
+        $token = $accessCookie->getValue();
 
         // El token es un JWT (3 segmentos separados por punto)
         $this->assertSame(3, count(explode('.', $token)));
 
-        $this->withHeader('Authorization', "Bearer {$token}")
+        // Funciona vía cookie HttpOnly
+        $this->withCredentials()
+            ->withUnencryptedCookie('syseng_token', $token)
             ->getJson('/api/auth/me')
             ->assertOk()
             ->assertJsonPath('role', 'student');
 
-        // Logout revoca el JWT (blacklist) → el mismo token ya no sirve
+        // Funciona vía Bearer (clientes API) y logout lo revoca en blacklist
         $this->withHeader('Authorization', "Bearer {$token}")
             ->postJson('/api/auth/logout')
-            ->assertOk();
+            ->assertOk()
+            ->assertCookieExpired('syseng_token')
+            ->assertCookieExpired('syseng_refresh');
 
         $this->withHeader('Authorization', "Bearer {$token}")
             ->getJson('/api/auth/me')

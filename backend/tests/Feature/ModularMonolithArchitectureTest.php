@@ -7,39 +7,62 @@ use App\Modules\Auth\DTOs\LoginDTO;
 use App\Modules\Auth\Services\AuthService;
 use App\Modules\Users\Services\StudentProfileService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class ModularMonolithArchitectureTest extends TestCase
 {
+    use DatabaseTransactions;
+
+    private string $teacherEmail;
+    private string $teacherPassword;
+    private string $studentEmail;
+    private string $studentPassword;
+    private User $teacherUser;
+    private User $studentUser;
+
     protected function setUp(): void
     {
         parent::setUp();
-        User::updateOrCreate(
-            ['email' => 'estudiante@sysengacademy.dev'],
-            [
-                'name' => 'Estudiante Demo',
-                'password' => bcrypt('estudiante1234'),
-                'role' => 'student',
-            ]
-        );
+
+        $this->teacherEmail = 'docente_test_' . Str::lower(Str::random(6)) . '@sysengacademy.test';
+        $this->teacherPassword = 'Tch!' . Str::random(14);
+        $this->studentEmail = 'estudiante_test_' . Str::lower(Str::random(6)) . '@sysengacademy.test';
+        $this->studentPassword = 'Std!' . Str::random(14);
+
+        $this->teacherUser = User::create([
+            'name' => 'Docente Test',
+            'email' => $this->teacherEmail,
+            'password' => bcrypt($this->teacherPassword),
+            'role' => 'admin',
+            'email_verified_at' => now(),
+        ]);
+
+        $this->studentUser = User::create([
+            'name' => 'Estudiante Demo',
+            'email' => $this->studentEmail,
+            'password' => bcrypt($this->studentPassword),
+            'role' => 'student',
+            'email_verified_at' => now(),
+        ]);
     }
 
     /**
-     * Verifica que el servicio modular AuthService autentica correctamente al docente principal.
+     * Verifica que el servicio modular AuthService autentica correctamente al docente.
      */
     public function test_modular_auth_service_authenticates_teacher(): void
     {
         $authService = app(AuthService::class);
         $dto = LoginDTO::fromArray([
-            'email'    => 'andrescamilomartinez330@gmail.com',
-            'password' => 'kimetsunoyaiBa1',
+            'email'    => $this->teacherEmail,
+            'password' => $this->teacherPassword,
         ]);
 
         $result = $authService->login($dto);
 
         $this->assertArrayHasKey('user', $result);
         $this->assertArrayHasKey('token', $result);
-        $this->assertEquals('andrescamilomartinez330@gmail.com', $result['user']->email);
+        $this->assertEquals($this->teacherEmail, $result['user']->email);
         $this->assertContains($result['user']->role, ['admin', 'instructor']);
     }
 
@@ -50,15 +73,15 @@ class ModularMonolithArchitectureTest extends TestCase
     {
         $authService = app(AuthService::class);
         $dto = LoginDTO::fromArray([
-            'email'    => 'estudiante@sysengacademy.dev',
-            'password' => 'estudiante1234',
+            'email'    => $this->studentEmail,
+            'password' => $this->studentPassword,
         ]);
 
         $result = $authService->login($dto);
 
         $this->assertArrayHasKey('user', $result);
         $this->assertArrayHasKey('token', $result);
-        $this->assertEquals('estudiante@sysengacademy.dev', $result['user']->email);
+        $this->assertEquals($this->studentEmail, $result['user']->email);
         $this->assertEquals('student', $result['user']->role);
     }
 
@@ -71,8 +94,8 @@ class ModularMonolithArchitectureTest extends TestCase
 
         $authService = app(AuthService::class);
         $dto = LoginDTO::fromArray([
-            'email'    => 'estudiante@sysengacademy.dev',
-            'password' => 'password_incorrecto_123',
+            'email'    => $this->studentEmail,
+            'password' => 'wrong_' . Str::random(12),
         ]);
 
         $authService->login($dto);
@@ -84,12 +107,14 @@ class ModularMonolithArchitectureTest extends TestCase
     public function test_http_login_endpoint(): void
     {
         $response = $this->postJson('/api/auth/login', [
-            'email'    => 'estudiante@sysengacademy.dev',
-            'password' => 'estudiante1234',
+            'email'    => $this->studentEmail,
+            'password' => $this->studentPassword,
         ]);
 
         $response->assertStatus(200)
-            ->assertJsonStructure(['user' => ['id', 'name', 'email', 'role'], 'token']);
+            ->assertJsonMissingPath('token')
+            ->assertJsonStructure(['user' => ['id', 'name', 'email', 'role'], 'authenticated'])
+            ->assertCookie('syseng_token');
     }
 
     /**
@@ -97,10 +122,7 @@ class ModularMonolithArchitectureTest extends TestCase
      */
     public function test_student_cannot_access_teacher_overview(): void
     {
-        $student = User::where('email', 'estudiante@sysengacademy.dev')->first()
-            ?? User::where('role', 'student')->first();
-
-        $response = $this->actingAs($student, 'sanctum')
+        $response = $this->actingAs($this->studentUser, 'sanctum')
             ->getJson('/api/teacher/overview');
 
         $response->assertStatus(403);
@@ -111,10 +133,7 @@ class ModularMonolithArchitectureTest extends TestCase
      */
     public function test_teacher_can_access_teacher_overview_and_students(): void
     {
-        $teacher = User::where('email', 'andrescamilomartinez330@gmail.com')->first()
-            ?? User::where('role', 'admin')->first();
-
-        $response = $this->actingAs($teacher, 'sanctum')
+        $response = $this->actingAs($this->teacherUser, 'sanctum')
             ->getJson('/api/teacher/overview');
 
         $response->assertStatus(200)
@@ -124,7 +143,7 @@ class ModularMonolithArchitectureTest extends TestCase
                 'popular_courses',
             ]);
 
-        $studentsResponse = $this->actingAs($teacher, 'sanctum')
+        $studentsResponse = $this->actingAs($this->teacherUser, 'sanctum')
             ->getJson('/api/teacher/students');
 
         $studentsResponse->assertStatus(200);
@@ -135,9 +154,7 @@ class ModularMonolithArchitectureTest extends TestCase
      */
     public function test_student_profile_summary_endpoint(): void
     {
-        $student = User::where('email', 'estudiante@sysengacademy.dev')->first();
-
-        $response = $this->actingAs($student, 'sanctum')
+        $response = $this->actingAs($this->studentUser, 'sanctum')
             ->getJson('/api/profile/summary');
 
         $response->assertStatus(200)

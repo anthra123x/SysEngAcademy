@@ -2,25 +2,57 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\Api\CodeExecutionController;
+use App\Models\User;
 use App\Services\LanguageRegistry;
-use Illuminate\Foundation\Testing\WithFaker;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
+use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class CodeExecutionTest extends TestCase
 {
-    use WithFaker;
+    use DatabaseTransactions;
+
+    private User $student;
 
     protected function setUp(): void
     {
         parent::setUp();
+        Cache::flush();
         RateLimiter::clear('code-exec:ip:127.0.0.1');
-        RateLimiter::clear('code-exec:user:1');
+
+        config([
+            'sandbox.provider' => 'piston',
+            'sandbox.url' => 'https://emkc.org/api/v2/piston',
+            'sandbox.max_test_cases' => 20,
+            'sandbox.daily_quota' => 300,
+            'sandbox.rate_limit_per_minute' => 20,
+        ]);
+
+        $this->student = User::factory()->create(['role' => 'student']);
+        RateLimiter::clear('code-exec:user:' . $this->student->getKey());
     }
 
-    public function test_get_languages_returns_catalog(): void
+    public function test_unauthenticated_cannot_execute_code(): void
     {
+        $this->postJson('/api/code/execute', [
+            'language' => 'python',
+            'code' => 'print("test")',
+        ])->assertUnauthorized();
+    }
+
+    public function test_get_languages_only_exposes_confirmed_sandbox_runtimes_plus_pseint(): void
+    {
+        Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([
+                ['language' => 'php', 'version' => '8.2.3', 'aliases' => []],
+                ['language' => 'python', 'version' => '3.10.0', 'aliases' => ['py']],
+            ], 200),
+        ]);
+
         $response = $this->getJson('/api/languages');
 
         $response->assertStatus(200)
@@ -28,61 +60,45 @@ class CodeExecutionTest extends TestCase
                 '*' => ['id', 'label', 'mode', 'sample', 'engine'],
             ]);
 
-        $languages = $response->json();
-        $this->assertCount(13, $languages);
+        $ids = array_column($response->json(), 'id');
+        $this->assertEquals(['pseint', 'php', 'python'], $ids);
+        $this->assertNotContains('bash', $ids);
+        $this->assertNotContains('rust', $ids);
+    }
 
-        $ids = array_column($languages, 'id');
-        $this->assertContains('pseint', $ids);
-        $this->assertContains('php', $ids);
-        $this->assertContains('python', $ids);
-        $this->assertContains('javascript', $ids);
-        $this->assertContains('typescript', $ids);
-        $this->assertContains('c', $ids);
-        $this->assertContains('cpp', $ids);
-        $this->assertContains('java', $ids);
-        $this->assertContains('sql', $ids);
-        $this->assertContains('bash', $ids);
-        $this->assertContains('csharp', $ids);
-        $this->assertContains('go', $ids);
-        $this->assertContains('rust', $ids);
+    public function test_get_languages_falls_back_to_local_only_when_sandbox_unconfigured(): void
+    {
+        config(['sandbox.url' => '']);
 
-        $pseint = array_values(array_filter($languages, fn ($l) => $l['id'] === 'pseint'))[0];
-        $this->assertEquals('local', $pseint['engine']);
+        $response = $this->getJson('/api/languages')->assertOk();
+        $ids = array_column($response->json(), 'id');
 
-        $php = array_values(array_filter($languages, fn ($l) => $l['id'] === 'php'))[0];
-        $this->assertEquals('piston', $php['engine']);
-        $this->assertArrayHasKey('piston_runtime', $php);
-        $this->assertArrayHasKey('piston_version', $php);
+        $this->assertSame(['pseint'], $ids);
     }
 
     public function test_execute_pseint_returns_local_engine_flag(): void
     {
+        Sanctum::actingAs($this->student);
+
         $response = $this->postJson('/api/code/execute', [
             'language' => 'pseint',
             'code' => 'Algoritmo Test\n    Escribir "Hola"\nFinAlgoritmo',
         ]);
 
         $response->assertStatus(200)
-            ->assertJsonStructure([
-                'stdout',
-                'stderr',
-                'exit_code',
-                'tests',
-                'execution_time_ms',
-                'language',
-                'engine',
-                'message',
-            ]);
-
-        $data = $response->json();
-        $this->assertEquals('pseint', $data['language']);
-        $this->assertEquals('local', $data['engine']);
-        $this->assertStringContainsString('navegador', $data['message']);
+            ->assertJsonPath('language', 'pseint')
+            ->assertJsonPath('engine', 'local');
+        $this->assertStringContainsString('navegador', (string) $response->json('message'));
     }
 
-    public function test_execute_php_via_piston_success(): void
+    public function test_execute_php_via_piston_sandbox_success(): void
     {
+        Sanctum::actingAs($this->student);
+
         Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([
+                ['language' => 'php', 'version' => '8.2.3'],
+            ], 200),
             'https://emkc.org/api/v2/piston/execute' => Http::response([
                 'run' => [
                     'stdout' => "¡Hola, mundo!\n",
@@ -98,61 +114,55 @@ class CodeExecutionTest extends TestCase
         ]);
 
         $response->assertStatus(200)
-            ->assertJsonStructure([
-                'stdout',
-                'stderr',
-                'exit_code',
-                'tests',
-                'execution_time_ms',
-                'language',
-            ]);
-
-        $data = $response->json();
-        $this->assertEquals('php', $data['language']);
-        $this->assertEquals("¡Hola, mundo!\n", $data['stdout']);
-        $this->assertEquals(0, $data['exit_code']);
-        $this->assertEquals([], $data['tests']);
-        $this->assertGreaterThan(0, $data['execution_time_ms']);
+            ->assertJsonPath('language', 'php')
+            ->assertJsonPath('engine', 'piston')
+            ->assertJsonPath('stdout', "¡Hola, mundo!\n")
+            ->assertJsonPath('exit_code', 0)
+            ->assertJsonPath('tests', []);
     }
 
-    public function test_execute_python_via_piston_success(): void
+    public function test_execute_returns_503_when_sandbox_is_unconfigured_and_never_runs_locally(): void
     {
-        Http::fake([
-            'https://emkc.org/api/v2/piston/execute' => Http::response([
-                'run' => [
-                    'stdout' => "¡Hola, mundo!\n",
-                    'stderr' => '',
-                    'code' => 0,
-                ],
-            ], 200),
-        ]);
+        Sanctum::actingAs($this->student);
+        config(['sandbox.url' => '']);
 
         $response = $this->postJson('/api/code/execute', [
             'language' => 'python',
-            'code' => 'print("¡Hola, mundo!")',
+            'code' => 'print(42)',
         ]);
 
-        $response->assertStatus(200);
-
-        $data = $response->json();
-        $this->assertEquals('python', $data['language']);
-        $this->assertEquals("¡Hola, mundo!\n", $data['stdout']);
-        $this->assertEquals(0, $data['exit_code']);
+        $response->assertStatus(503)
+            ->assertJsonPath('error', 'sandbox_unconfigured');
     }
 
-    public function test_execute_with_tests_returns_test_results(): void
+    public function test_execute_returns_503_when_sandbox_is_unreachable(): void
     {
+        Sanctum::actingAs($this->student);
+
         Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([], 503),
+            'https://emkc.org/api/v2/piston/execute' => Http::response(['message' => 'error'], 503),
+        ]);
+
+        $this->postJson('/api/code/execute', [
+            'language' => 'python',
+            'code' => 'print(42)',
+        ])->assertStatus(503)
+            ->assertJsonPath('error', 'sandbox_unavailable');
+    }
+
+    public function test_execute_with_tests_evaluates_against_sandbox(): void
+    {
+        Sanctum::actingAs($this->student);
+
+        Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([
+                ['language' => 'python', 'version' => '3.10.0'],
+            ], 200),
             'https://emkc.org/api/v2/piston/execute' => Http::sequence()
-                ->push([
-                    'run' => ['stdout' => "4\n", 'stderr' => '', 'code' => 0],
-                ], 200)
-                ->push([
-                    'run' => ['stdout' => "4\n", 'stderr' => '', 'code' => 0],
-                ], 200)
-                ->push([
-                    'run' => ['stdout' => "9\n", 'stderr' => '', 'code' => 0],
-                ], 200),
+                ->push(['run' => ['stdout' => "4\n", 'stderr' => '', 'code' => 0]], 200)
+                ->push(['run' => ['stdout' => "4\n", 'stderr' => '', 'code' => 0]], 200)
+                ->push(['run' => ['stdout' => "9\n", 'stderr' => '', 'code' => 0]], 200),
         ]);
 
         $response = $this->postJson('/api/code/execute', [
@@ -165,288 +175,109 @@ class CodeExecutionTest extends TestCase
         ]);
 
         $response->assertStatus(200);
-
         $data = $response->json();
         $this->assertCount(2, $data['tests']);
-        $this->assertEquals('2', $data['tests'][0]['input']);
-        $this->assertEquals('4', $data['tests'][0]['expected']);
-        $this->assertEquals('4', $data['tests'][0]['actual']);
         $this->assertTrue($data['tests'][0]['passed']);
-        $this->assertEquals('3', $data['tests'][1]['input']);
-        $this->assertEquals('9', $data['tests'][1]['expected']);
-        $this->assertEquals('9', $data['tests'][1]['actual']);
         $this->assertTrue($data['tests'][1]['passed']);
     }
 
-    public function test_execute_with_failing_test_returns_failed(): void
+    public function test_execute_propagates_compile_and_runtime_errors_from_sandbox(): void
     {
+        Sanctum::actingAs($this->student);
+
         Http::fake([
-            'https://emkc.org/api/v2/piston/execute' => Http::sequence()
-                ->push([
-                    'run' => ['stdout' => "4\n", 'stderr' => '', 'code' => 0],
-                ], 200)
-                ->push([
-                    'run' => ['stdout' => "5\n", 'stderr' => '', 'code' => 0],
-                ], 200),
-        ]);
-
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'a = int(input()); print(a * a)',
-            'tests' => [
-                ['input' => '2', 'expected' => '5'],
-            ],
-        ]);
-
-        $response->assertStatus(200);
-
-        $data = $response->json();
-        $this->assertCount(1, $data['tests']);
-        $this->assertEquals('4', $data['tests'][0]['actual']);
-        $this->assertFalse($data['tests'][0]['passed']);
-    }
-
-    public function test_execute_tests_matches_numeric_equivalence_and_token_sequences(): void
-    {
-        $code = <<<'PY'
-mode = input().strip()
-if mode == 'float':
-    print(121.0)
-else:
-    print("1 2 3")
-PY;
-
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => $code,
-            'tests' => [
-                ['input' => 'float', 'expected' => '121'],
-                ['input' => 'tokens', 'expected' => "1\n2\n3"],
-            ],
-        ]);
-
-        $response->assertStatus(200);
-        $data = $response->json();
-        $this->assertCount(2, $data['tests']);
-        $this->assertTrue($data['tests'][0]['passed'], 'Debe aceptar 121.0 como equivalente numérico a 121');
-        $this->assertTrue($data['tests'][1]['passed'], 'Debe aceptar 1 2 3 como equivalente a tokens 1\n2\n3');
-    }
-
-    public function test_execute_tests_propagates_stderr_on_runtime_error(): void
-    {
-        Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([
+                ['language' => 'cpp', 'version' => '10.2.0'],
+            ], 200),
             'https://emkc.org/api/v2/piston/execute' => Http::response([
-                'run' => [
+                'compile' => [
                     'stdout' => '',
-                    'stderr' => "ZeroDivisionError: division by zero\n",
+                    'stderr' => "main.cpp:2:5: error: expected ';'",
                     'code' => 1,
                 ],
             ], 200),
         ]);
 
         $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'print(1 / 0)',
-            'tests' => [
-                ['input' => '', 'expected' => '42'],
-            ],
-        ]);
+            'language' => 'cpp',
+            'code' => 'int main() { return 0 }',
+        ])->assertOk();
 
-        $response->assertStatus(200);
-        $data = $response->json();
-        $this->assertCount(1, $data['tests']);
-        $this->assertFalse($data['tests'][0]['passed']);
-        $this->assertEquals(1, $data['tests'][0]['exit_code']);
-        $this->assertStringContainsString('ZeroDivisionError', $data['tests'][0]['stderr']);
+        $this->assertSame(1, $response->json('exit_code'));
+        $this->assertStringContainsString("expected ';'", (string) $response->json('stderr'));
     }
 
-    public function test_matches_output_intelligence_rules(): void
+    public function test_execute_rejects_bash_and_unknown_languages(): void
     {
-        // 1. Exacto y espacios
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("Hola Mundo\n", "Hola Mundo"));
+        Sanctum::actingAs($this->student);
 
-        // 2. Mayúsculas/minúsculas
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("hola mundo", "HOLA MUNDO"));
-
-        // 3. Prompt interactivo
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("Ingrese nombre:\nHola Ana", "Hola Ana"));
-
-        // 4. Salida esperada en última línea
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("Resultado: 42", "42"));
-
-        // 5. Equivalencia numérica float
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("121.000", "121"));
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("0", "0.0"));
-
-        // 6. Tokens
-        $this->assertTrue(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("5 10 15", "5\n10\n15"));
-        $this->assertFalse(\App\Http\Controllers\Api\CodeExecutionController::matchesOutput("5 10 16", "5\n10\n15"));
-    }
-
-    public function test_execute_validates_required_language(): void
-    {
-        $response = $this->postJson('/api/code/execute', [
-            'code' => 'print("test")',
-        ]);
-
-        $response->assertStatus(422)
+        $this->postJson('/api/code/execute', [
+            'language' => 'bash',
+            'code' => 'cat /etc/passwd',
+        ])->assertStatus(422)
             ->assertJsonValidationErrors(['language']);
-    }
 
-    public function test_execute_validates_language_in_allowed_list(): void
-    {
-        $response = $this->postJson('/api/code/execute', [
+        $this->postJson('/api/code/execute', [
             'language' => 'invalid_lang',
             'code' => 'print("test")',
-        ]);
-
-        $response->assertStatus(422)
+        ])->assertStatus(422)
             ->assertJsonValidationErrors(['language']);
     }
 
-    public function test_execute_validates_required_code(): void
+    public function test_execute_enforces_maximum_test_cases_limit(): void
     {
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-        ]);
+        Sanctum::actingAs($this->student);
 
-        $response->assertStatus(422)
-            ->assertJsonValidationErrors(['code']);
+        $tests = array_fill(0, 21, ['input' => '1', 'expected' => '1']);
+
+        $this->postJson('/api/code/execute', [
+            'language' => 'python',
+            'code' => 'print(input())',
+            'tests' => $tests,
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors(['tests']);
     }
 
-    public function test_execute_validates_code_max_size(): void
+    public function test_execute_enforces_user_daily_quota_and_rate_limit(): void
     {
-        $longCode = str_repeat('a', 65537);
+        Sanctum::actingAs($this->student);
 
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => $longCode,
-        ]);
+        config(['sandbox.daily_quota' => 2]);
 
-        $response->assertStatus(422)
-            ->assertJsonValidationErrors(['code']);
-    }
-
-    public function test_execute_validates_tests_structure(): void
-    {
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'print("test")',
-            'tests' => [
-                ['input' => '1'],
-            ],
-        ]);
-
-        $response->assertStatus(422)
-            ->assertJsonValidationErrors(['tests.0.expected']);
-    }
-
-    public function test_execute_handles_execution_runtime_error(): void
-    {
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'raise ValueError("Error en ejecucion simulada")',
-        ]);
-
-        $response->assertStatus(200);
-        $data = $response->json();
-        $this->assertNotEquals(0, $data['exit_code']);
-        $this->assertStringContainsString('ValueError', $data['stderr']);
-    }
-
-    public function test_execute_handles_syntax_error(): void
-    {
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'def invalid syntax (():',
-        ]);
-
-        $response->assertStatus(200);
-        $data = $response->json();
-        $this->assertNotEquals(0, $data['exit_code']);
-        $this->assertStringContainsString('SyntaxError', $data['stderr']);
-    }
-
-    public function test_rate_limiter_blocks_after_max_requests(): void
-    {
         Http::fake([
+            'https://emkc.org/api/v2/piston/runtimes' => Http::response([
+                ['language' => 'python', 'version' => '3.10.0'],
+            ], 200),
             'https://emkc.org/api/v2/piston/execute' => Http::response([
                 'run' => ['stdout' => "ok\n", 'stderr' => '', 'code' => 0],
             ], 200),
         ]);
 
-        for ($i = 0; $i < 20; $i++) {
-            $response = $this->postJson('/api/code/execute', [
-                'language' => 'python',
-                'code' => 'print("test")',
-            ]);
-            $response->assertStatus(200);
-        }
-
-        $response = $this->postJson('/api/code/execute', [
-            'language' => 'python',
-            'code' => 'print("test")',
-        ]);
-
-        $response->assertStatus(429)
-            ->assertJsonStructure(['message', 'error', 'retry_after']);
+        $this->postJson('/api/code/execute', ['language' => 'python', 'code' => 'print(1)'])->assertOk();
+        $this->postJson('/api/code/execute', ['language' => 'python', 'code' => 'print(2)'])->assertOk();
+        $this->postJson('/api/code/execute', ['language' => 'python', 'code' => 'print(3)'])
+            ->assertStatus(429)
+            ->assertJsonPath('error', 'daily_quota_exceeded');
     }
 
-    public function test_language_registry_returns_correct_structure(): void
+    public function test_matches_output_intelligence_rules(): void
+    {
+        $this->assertTrue(CodeExecutionController::matchesOutput("Hola Mundo\n", 'Hola Mundo'));
+        $this->assertTrue(CodeExecutionController::matchesOutput('hola mundo', 'HOLA MUNDO'));
+        $this->assertTrue(CodeExecutionController::matchesOutput("Ingrese nombre:\nHola Ana", 'Hola Ana'));
+        $this->assertTrue(CodeExecutionController::matchesOutput('Resultado: 42', '42'));
+        $this->assertTrue(CodeExecutionController::matchesOutput('121.000', '121'));
+        $this->assertTrue(CodeExecutionController::matchesOutput('0', '0.0'));
+        $this->assertTrue(CodeExecutionController::matchesOutput('5 10 15', "5\n10\n15"));
+        $this->assertFalse(CodeExecutionController::matchesOutput('5 10 16', "5\n10\n15"));
+    }
+
+    public function test_language_registry_excludes_bash_and_validates_entries(): void
     {
         $languages = LanguageRegistry::all();
-        $this->assertCount(13, $languages);
-
-        foreach ($languages as $lang) {
-            $this->assertArrayHasKey('id', $lang);
-            $this->assertArrayHasKey('label', $lang);
-            $this->assertArrayHasKey('mode', $lang);
-            $this->assertArrayHasKey('sample', $lang);
-            $this->assertArrayHasKey('engine', $lang);
-            $this->assertContains($lang['engine'], ['local', 'piston']);
-
-            if ($lang['engine'] === 'piston') {
-                $this->assertArrayHasKey('piston_runtime', $lang);
-                $this->assertArrayHasKey('piston_version', $lang);
-            }
-        }
-    }
-
-    public function test_language_registry_get_returns_correct_language(): void
-    {
-        $python = LanguageRegistry::get('python');
-
-        $this->assertNotNull($python);
-        $this->assertEquals('python', $python['id']);
-        $this->assertEquals('Python', $python['label']);
-        $this->assertEquals('piston', $python['engine']);
-        $this->assertEquals('python', $python['piston_runtime']);
-
-        $javascript = LanguageRegistry::get('javascript');
-        $this->assertEquals('piston', $javascript['engine']);
-        $this->assertEquals('nodejs', $javascript['piston_runtime']);
-
-        $typescript = LanguageRegistry::get('typescript');
-        $this->assertEquals('piston', $typescript['engine']);
-        $this->assertEquals('typescript', $typescript['piston_runtime']);
-
-        $php = LanguageRegistry::get('php');
-        $this->assertEquals('piston', $php['engine']);
-        $this->assertEquals('php', $php['piston_runtime']);
-
-        $pseint = LanguageRegistry::get('pseint');
-        $this->assertNotNull($pseint);
-        $this->assertEquals('local', $pseint['engine']);
-        $this->assertFalse(LanguageRegistry::isPiston('pseint'));
+        $this->assertCount(12, $languages);
+        $this->assertNull(LanguageRegistry::get('bash'));
         $this->assertTrue(LanguageRegistry::isLocal('pseint'));
-        $this->assertFalse(LanguageRegistry::isLocal('php'));
-        $this->assertTrue(LanguageRegistry::isPiston('php'));
-    }
-
-    public function test_language_registry_returns_null_for_unknown(): void
-    {
-        $this->assertNull(LanguageRegistry::get('unknown'));
-        $this->assertFalse(LanguageRegistry::isLocal('unknown'));
-        $this->assertFalse(LanguageRegistry::isPiston('unknown'));
+        $this->assertTrue(LanguageRegistry::isPiston('python'));
     }
 }

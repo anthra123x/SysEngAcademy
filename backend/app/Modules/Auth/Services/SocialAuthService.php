@@ -9,37 +9,72 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Laravel\Socialite\Facades\Socialite;
+use RuntimeException;
 
 class SocialAuthService
 {
+    private const STATE_TTL_SECONDS = 600;
+
     /**
      * Proveedores soportados oficialmente.
+     *
+     * @var array<int, string>
      */
     protected array $supportedProviders = ['google', 'github'];
 
     /**
-     * Genera la URL de redirección hacia el proveedor OAuth con state anti-CSRF.
+     * Inicia el flujo OAuth generando state firmado HMAC, PKCE S256 y secreto
+     * vinculante en cookie HttpOnly de navegador.
+     *
+     * @return array{url: string, state: string, binding_secret: string, expires_in: int}
      */
-    public function getRedirectUrl(string $provider, ?string $scopeType = null, ?User $currentUser = null): string
-    {
+    public function startOAuthRedirect(
+        string $provider,
+        ?string $scopeType = null,
+        ?User $currentUser = null,
+        string $mode = 'redirect',
+        bool $explicitLink = false
+    ): array {
         $this->ensureSupportedProvider($provider);
+        $this->ensureProviderConfigured($provider);
 
-        $state = Str::random(40);
-        $stateData = [
+        $redirectUri = $this->resolveRedirectUri($provider);
+        $nonce = bin2hex(random_bytes(16));
+        $bindingSecret = bin2hex(random_bytes(16));
+        $codeVerifier = $this->base64UrlEncode(random_bytes(48));
+        $codeChallenge = $this->base64UrlEncode(hash('sha256', $codeVerifier, true));
+
+        $now = time();
+        $statePayload = $this->base64UrlEncode((string) json_encode([
+            'n' => $nonce,
+            'p' => $provider,
+            'iat' => $now,
+            'exp' => $now + self::STATE_TTL_SECONDS,
+        ]));
+        $signature = hash_hmac('sha256', $statePayload, AuthTokenService::secret());
+        $signedState = "{$statePayload}.{$signature}";
+
+        // La vinculación con usuario autenticado únicamente se autoriza desde sesión servidor verificada
+        $linkingUserId = ($currentUser && $explicitLink) ? (int) $currentUser->id : null;
+
+        Cache::put("oauth_state_{$nonce}", [
             'provider' => $provider,
-            'user_id' => $currentUser?->id,
+            'linking_user_id' => $linkingUserId,
             'scope_type' => $scopeType,
-            'created_at' => now()->timestamp,
-        ];
+            'mode' => in_array($mode, ['popup', 'redirect'], true) ? $mode : 'redirect',
+            'redirect_uri' => $redirectUri,
+            'binding_hash' => hash('sha256', $bindingSecret),
+            'code_verifier' => $codeVerifier,
+            'created_at' => $now,
+        ], now()->addSeconds(self::STATE_TTL_SECONDS));
 
-        // Guardamos el state temporalmente por 15 minutos en caché
-        Cache::put("oauth_state_{$state}", $stateData, now()->addMinutes(15));
-
+        /** @var \Laravel\Socialite\Two\AbstractProvider $driver */
         $driver = Socialite::driver($provider)->stateless();
+        $driver->redirectUrl($redirectUri);
 
         if ($provider === 'github') {
-            // Scope progresivo: si se solicita permisos para repositorios, pedir public_repo
             if (in_array($scopeType, ['repo', 'public_repo'], true)) {
                 $driver->scopes(['read:user', 'user:email', 'public_repo']);
             } else {
@@ -49,61 +84,57 @@ class SocialAuthService
             $driver->scopes(['openid', 'profile', 'email']);
         }
 
-        return $driver->with(['state' => $state])->redirect()->getTargetUrl();
+        $targetUrl = $driver->with([
+            'state' => $signedState,
+            'code_challenge' => $codeChallenge,
+            'code_challenge_method' => 'S256',
+        ])->redirect()->getTargetUrl();
+
+        return [
+            'url' => $targetUrl,
+            'state' => $signedState,
+            'binding_secret' => $bindingSecret,
+            'expires_in' => self::STATE_TTL_SECONDS,
+        ];
     }
 
     /**
-     * Procesa el callback del proveedor OAuth, intercambia el código, sincroniza
-     * la cuenta social y emite el token JWT para la sesión.
+     * Compatibilidad con callers internos: retorna únicamente la URL de redirección.
      */
-    public function handleCallback(string $provider, ?string $state = null, ?string $redirectUri = null): array
+    public function getRedirectUrl(string $provider, ?string $scopeType = null, ?User $currentUser = null): string
+    {
+        $started = $this->startOAuthRedirect($provider, $scopeType, $currentUser, 'redirect', $currentUser !== null);
+
+        return $started['url'];
+    }
+
+    /**
+     * Procesa el callback del proveedor OAuth tras verificar firma HMAC del state,
+     * uso único en caché, cookie vinculante del navegador de origen y PKCE.
+     */
+    public function handleCallback(string $provider, ?string $state = null, ?string $bindingCookie = null): array
     {
         $this->ensureSupportedProvider($provider);
+        $this->ensureProviderConfigured($provider);
 
-        // Validar el state anti-CSRF (desde caché o desde payload base64url)
-        $cachedState = $state ? Cache::pull("oauth_state_{$state}") : null;
-        if (! $cachedState && $state) {
-            try {
-                $b64 = strtr($state, '-_', '+/');
-                $b64 .= str_repeat('=', (4 - strlen($b64) % 4) % 4);
-                $decoded = json_decode(base64_decode($b64), true);
-                if (is_array($decoded) && isset($decoded['provider'])) {
-                    $cachedState = [
-                        'provider' => $decoded['provider'],
-                        'user_id' => $decoded['user_id'] ?? null,
-                        'scope_type' => $decoded['scope_type'] ?? null,
-                        'redirect_uri' => $decoded['redirect_uri'] ?? null,
-                    ];
-                }
-            } catch (\Throwable) {
-                // Ignore decoding error
-            }
-        }
-        $linkingUserId = $cachedState['user_id'] ?? null;
-        $scopeType = $cachedState['scope_type'] ?? null;
-        $effectiveRedirectUri = $redirectUri ?: ($cachedState['redirect_uri'] ?? null);
-        if (!$effectiveRedirectUri || str_contains($effectiveRedirectUri, 'onrender.com')) {
-            $effectiveRedirectUri = app()->isLocal()
-                ? "http://localhost:8000/api/auth/{$provider}/callback"
-                : "https://www.sysengacademy.site/api/auth/{$provider}/callback";
-        }
+        $stateData = $this->verifyAndConsumeState($provider, $state, $bindingCookie);
 
-        $clientSecret = config("services.{$provider}.client_secret");
-        if (empty($clientSecret)) {
-            $upper = strtoupper($provider);
-            throw new \RuntimeException("Falta configurar la variable de entorno {$upper}_CLIENT_SECRET en el panel de Render.");
-        }
+        $linkingUserId = $stateData['linking_user_id'] ?? null;
+        $scopeType = $stateData['scope_type'] ?? null;
+        $redirectUri = $stateData['redirect_uri'] ?? $this->resolveRedirectUri($provider);
+        $codeVerifier = $stateData['code_verifier'] ?? null;
 
         /** @var \Laravel\Socialite\Two\AbstractProvider $driver */
         $driver = Socialite::driver($provider)->stateless();
-        if ($effectiveRedirectUri) {
-            $driver->redirectUrl($effectiveRedirectUri);
+        $driver->redirectUrl($redirectUri);
+        if (is_string($codeVerifier) && $codeVerifier !== '') {
+            $driver->with(['code_verifier' => $codeVerifier]);
         }
 
         $socialiteUser = $driver->user();
 
         $providerUserId = (string) $socialiteUser->getId();
-        $email = $socialiteUser->getEmail();
+        $rawEmail = $socialiteUser->getEmail();
         $name = $socialiteUser->getName() ?: $socialiteUser->getNickname() ?: 'Estudiante';
         $avatar = $socialiteUser->getAvatar();
         $nickname = $socialiteUser->getNickname();
@@ -111,12 +142,24 @@ class SocialAuthService
         $refreshToken = $socialiteUser->refreshToken ?? null;
         $expiresIn = $socialiteUser->expiresIn ?? null;
 
-        // Fallback especial para GitHub si el correo es privado en su perfil
-        if ($provider === 'github' && empty($email) && !empty($accessToken)) {
-            $email = $this->fetchGitHubPrimaryEmail($accessToken);
+        $emailVerified = false;
+        if ($provider === 'google') {
+            $rawUser = property_exists($socialiteUser, 'user') && is_array($socialiteUser->user)
+                ? $socialiteUser->user
+                : [];
+            $verifiedFlag = $rawUser['email_verified'] ?? $rawUser['verified_email'] ?? false;
+            $emailVerified = filter_var($verifiedFlag, FILTER_VALIDATE_BOOLEAN);
+        } elseif ($provider === 'github') {
+            if (!empty($accessToken)) {
+                $verifiedPrimary = $this->fetchGitHubVerifiedEmail($accessToken);
+                if ($verifiedPrimary !== null) {
+                    $rawEmail = $verifiedPrimary;
+                    $emailVerified = true;
+                }
+            }
         }
 
-        $email = $email ? strtolower(trim($email)) : null;
+        $email = $rawEmail ? strtolower(trim((string) $rawEmail)) : null;
 
         // Determinar scopes otorgados
         $grantedScopes = ['read:user', 'user:email'];
@@ -124,13 +167,15 @@ class SocialAuthService
             $grantedScopes[] = 'public_repo';
         }
 
-        // 1. Buscar si la identidad social ya existe en la base de datos
         $socialAccount = SocialAccount::where('provider', $provider)
             ->where('provider_user_id', $providerUserId)
             ->first();
 
         if ($socialAccount) {
-            // Actualizar tokens y metadatos
+            if ($linkingUserId !== null && (int) $socialAccount->user_id !== (int) $linkingUserId) {
+                throw new InvalidArgumentException("Esta cuenta de {$provider} ya está vinculada a otro perfil.");
+            }
+
             $socialAccount->update([
                 'nickname' => $nickname ?: $socialAccount->nickname,
                 'avatar_url' => $avatar ?: $socialAccount->avatar_url,
@@ -142,20 +187,22 @@ class SocialAuthService
 
             $user = $socialAccount->user;
         } else {
-            // 2. Si no existe la identidad social, verificar si hay vinculación explícita o match por correo
             $user = null;
 
-            if ($linkingUserId) {
-                $user = User::find($linkingUserId);
+            if ($linkingUserId !== null) {
+                $user = User::find((int) $linkingUserId);
+                if (!$user) {
+                    throw new InvalidArgumentException('No se encontró la cuenta de usuario autorizada para vincular.');
+                }
             }
 
-            if (!$user && $email) {
+            // Auto-link por correo únicamente si el proveedor confirmó el correo como verificado
+            if (!$user && $email && $emailVerified) {
                 $user = User::where('email', $email)->first();
             }
 
             if ($user) {
-                // Si el usuario existe pero no tenía email verificado, se verifica al confirmar con Google/GitHub
-                if (!$user->email_verified_at) {
+                if (!$user->email_verified_at && $emailVerified) {
                     $user->email_verified_at = now();
                     $user->save();
                 }
@@ -165,14 +212,13 @@ class SocialAuthService
                     $user->save();
                 }
             } else {
-                // 3. Crear nuevo usuario en la plataforma
                 $user = User::create([
                     'name' => $name,
                     'email' => $email ?: "user_{$providerUserId}@{$provider}.sysengacademy.site",
                     'password' => Hash::make(Str::random(32)),
                     'avatar' => $avatar,
                     'role' => 'student',
-                    'email_verified_at' => now(),
+                    'email_verified_at' => $emailVerified ? now() : null,
                     'last_activity_date' => now()->toDateString(),
                     'today_study_seconds' => 0,
                     'total_study_seconds' => 0,
@@ -180,7 +226,6 @@ class SocialAuthService
                 ]);
             }
 
-            // Crear el registro en social_accounts
             $socialAccount = SocialAccount::create([
                 'user_id' => $user->id,
                 'provider' => $provider,
@@ -194,13 +239,15 @@ class SocialAuthService
             ]);
         }
 
-        // Emitir JWT de sesión de SysEng Academy
         $token = AuthTokenService::issue($user);
+        $sessionRefreshToken = AuthTokenService::issueRefreshToken($user);
 
         return [
             'user' => $user->fresh(['socialAccounts']),
             'token' => $token,
+            'refresh_token' => $sessionRefreshToken,
             'provider' => $provider,
+            'mode' => $stateData['mode'] ?? 'redirect',
             'nickname' => $nickname,
             'has_repo_scope' => in_array('public_repo', $socialAccount->scopes ?? [], true),
             'is_new_user' => $user->wasRecentlyCreated,
@@ -208,40 +255,142 @@ class SocialAuthService
     }
 
     /**
-     * Consulta la API de correos de GitHub si el usuario tiene su email principal como privado.
+     * Valida firma HMAC del state, expiración, uso único en caché y secreto vinculante del navegador.
+     *
+     * @return array<string, mixed>
      */
-    protected function fetchGitHubPrimaryEmail(string $accessToken): ?string
+    protected function verifyAndConsumeState(string $provider, ?string $state, ?string $bindingCookie): array
+    {
+        if (!is_string($state) || !str_contains($state, '.')) {
+            throw new InvalidArgumentException('Parámetro state OAuth faltante o mal formado.');
+        }
+
+        [$payloadB64, $providedSig] = explode('.', $state, 2);
+        if ($payloadB64 === '' || $providedSig === '') {
+            throw new InvalidArgumentException('Firma de state OAuth inválida.');
+        }
+
+        $expectedSig = hash_hmac('sha256', $payloadB64, AuthTokenService::secret());
+        if (!hash_equals($expectedSig, $providedSig)) {
+            throw new InvalidArgumentException('Firma HMAC de state OAuth inválida.');
+        }
+
+        $decodedJson = $this->base64UrlDecode($payloadB64);
+        $decoded = json_decode((string) $decodedJson, true);
+        if (!is_array($decoded) || empty($decoded['n']) || empty($decoded['p']) || empty($decoded['exp'])) {
+            throw new InvalidArgumentException('Payload de state OAuth corrupto.');
+        }
+
+        if ($decoded['p'] !== $provider) {
+            throw new InvalidArgumentException('El proveedor del state OAuth no coincide.');
+        }
+
+        if ((int) $decoded['exp'] < time()) {
+            throw new InvalidArgumentException('La sesión OAuth ha expirado.');
+        }
+
+        $nonce = (string) $decoded['n'];
+        $cachedState = Cache::pull("oauth_state_{$nonce}");
+        if (!is_array($cachedState) || ($cachedState['provider'] ?? null) !== $provider) {
+            throw new InvalidArgumentException('La sesión OAuth ya fue utilizada o expiró.');
+        }
+
+        $expectedBindingHash = (string) ($cachedState['binding_hash'] ?? '');
+        $providedBindingHash = is_string($bindingCookie) && $bindingCookie !== ''
+            ? hash('sha256', $bindingCookie)
+            : '';
+
+        if ($expectedBindingHash === '' || $providedBindingHash === '' || !hash_equals($expectedBindingHash, $providedBindingHash)) {
+            throw new InvalidArgumentException('Validación de sesión del navegador (CSRF) fallida.');
+        }
+
+        return $cachedState;
+    }
+
+    protected function resolveRedirectUri(string $provider): string
+    {
+        $configured = trim((string) config("services.{$provider}.redirect", ''));
+        if ($configured !== '' && !str_contains($configured, 'onrender.com')) {
+            if (!app()->isLocal() || !str_contains($configured, 'www.sysengacademy.site')) {
+                return $configured;
+            }
+        }
+
+        $baseUrl = rtrim((string) config('app.url', ''), '/');
+        if (app()->isLocal() && ($baseUrl === '' || str_contains($baseUrl, 'www.sysengacademy.site'))) {
+            $baseUrl = 'http://localhost:8000';
+        } elseif ($baseUrl === '') {
+            $baseUrl = 'https://www.sysengacademy.site';
+        }
+
+        return "{$baseUrl}/api/auth/{$provider}/callback";
+    }
+
+    protected function ensureProviderConfigured(string $provider): void
+    {
+        $clientId = trim((string) config("services.{$provider}.client_id", ''));
+        $clientSecret = trim((string) config("services.{$provider}.client_secret", ''));
+
+        if ($clientId === '' || $clientSecret === '') {
+            $upper = strtoupper($provider);
+            throw new RuntimeException("Credenciales OAuth {$upper}_CLIENT_ID / {$upper}_CLIENT_SECRET no configuradas.");
+        }
+    }
+
+    /**
+     * Consulta la API de correos de GitHub y devuelve únicamente un correo verificado.
+     */
+    protected function fetchGitHubVerifiedEmail(string $accessToken): ?string
     {
         try {
             $response = Http::withToken($accessToken)
                 ->withHeaders(['Accept' => 'application/vnd.github+json'])
+                ->timeout(10)
                 ->get('https://api.github.com/user/emails');
 
             if ($response->successful()) {
                 $emails = $response->json();
+                if (!is_array($emails)) {
+                    return null;
+                }
                 foreach ($emails as $emailItem) {
-                    if (!empty($emailItem['primary']) && !empty($emailItem['verified'])) {
-                        return $emailItem['email'];
+                    if (!empty($emailItem['primary']) && !empty($emailItem['verified']) && !empty($emailItem['email'])) {
+                        return (string) $emailItem['email'];
                     }
                 }
-                if (!empty($emails[0]['email'])) {
-                    return $emails[0]['email'];
+                foreach ($emails as $emailItem) {
+                    if (!empty($emailItem['verified']) && !empty($emailItem['email'])) {
+                        return (string) $emailItem['email'];
+                    }
                 }
             }
         } catch (\Throwable) {
-            // Silencioso, usará fallback automático
+            // Silencioso: no vincula un correo si no se pudo comprobar verificación
         }
 
         return null;
     }
 
-    /**
-     * Valida que el proveedor sea compatible.
-     */
     protected function ensureSupportedProvider(string $provider): void
     {
         if (!in_array($provider, $this->supportedProviders, true)) {
             abort(400, "El proveedor de autenticación '{$provider}' no está soportado.");
         }
+    }
+
+    private function base64UrlEncode(string $data): string
+    {
+        return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+    }
+
+    private function base64UrlDecode(string $data): string|false
+    {
+        $b64 = strtr($data, '-_', '+/');
+        $pad = strlen($b64) % 4;
+        if ($pad > 0) {
+            $b64 .= str_repeat('=', 4 - $pad);
+        }
+
+        return base64_decode($b64, true);
     }
 }

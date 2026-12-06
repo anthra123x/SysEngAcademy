@@ -12,6 +12,8 @@ use App\Modules\Auth\DTOs\LoginDTO;
 use App\Modules\Auth\Services\AuthService;
 use App\Modules\Users\Services\StudentProfileService;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
 
 class LoadSimulationService
 {
@@ -44,53 +46,68 @@ class LoadSimulationService
         $startMemory = memory_get_usage(true);
         $globalStartTime = microtime(true);
 
-        $demoStudent = User::where('email', 'estudiante@sysengacademy.dev')->first()
-            ?? User::where('role', 'student')->first();
-        $demoTeacher = User::where('email', 'andrescamilomartinez330@gmail.com')->first()
-            ?? User::where('role', 'admin')->first();
+        $simPassword = Str::random(24);
+        $simStudentEmail = 'sim_student_' . Str::lower(Str::random(8)) . '@sim.sysengacademy.local';
+        $simTeacherEmail = 'sim_teacher_' . Str::lower(Str::random(8)) . '@sim.sysengacademy.local';
 
-        // 1. Simulación de logins concurrentes (Docentes y Estudiantes)
-        for ($c = 0; $c < $cycles; $c++) {
-            // Logins de estudiantes
-            for ($s = 0; $s < min($studentsCount, 10); $s++) {
-                $opStart = microtime(true);
-                try {
-                    $dto = LoginDTO::fromArray([
-                        'email'    => 'estudiante@sysengacademy.dev',
-                        'password' => 'estudiante1234',
-                    ]);
-                    $res = $this->authService->login($dto);
-                    if (empty($res['token'])) {
+        $demoStudent = User::create([
+            'name' => 'Estudiante Simulación',
+            'email' => $simStudentEmail,
+            'password' => Hash::make($simPassword),
+            'role' => 'student',
+            'email_verified_at' => now(),
+        ]);
+        $demoTeacher = User::create([
+            'name' => 'Docente Simulación',
+            'email' => $simTeacherEmail,
+            'password' => Hash::make($simPassword),
+            'role' => 'admin',
+            'email_verified_at' => now(),
+        ]);
+
+        try {
+            // 1. Simulación de logins concurrentes (Docentes y Estudiantes)
+            for ($c = 0; $c < $cycles; $c++) {
+                // Logins de estudiantes
+                for ($s = 0; $s < min($studentsCount, 10); $s++) {
+                    $opStart = microtime(true);
+                    try {
+                        $dto = LoginDTO::fromArray([
+                            'email'    => $simStudentEmail,
+                            'password' => $simPassword,
+                        ]);
+                        $res = $this->authService->login($dto);
+                        if (empty($res['token'])) {
+                            $errors++;
+                        }
+                    } catch (\Throwable $e) {
                         $errors++;
                     }
-                } catch (\Throwable $e) {
-                    $errors++;
+                    $latencies[] = (microtime(true) - $opStart) * 1000;
+                    $operationCounts['auth_login']++;
+                    $totalOperations++;
                 }
-                $latencies[] = (microtime(true) - $opStart) * 1000;
-                $operationCounts['auth_login']++;
-                $totalOperations++;
-            }
 
-            // Logins de docentes
-            for ($t = 0; $t < min($teachersCount, 5); $t++) {
-                $opStart = microtime(true);
-                try {
-                    $dto = LoginDTO::fromArray([
-                        'email'    => 'andrescamilomartinez330@gmail.com',
-                        'password' => 'kimetsunoyaiBa1',
-                    ]);
-                    $res = $this->authService->login($dto);
-                    if (empty($res['token'])) {
+                // Logins de docentes
+                for ($t = 0; $t < min($teachersCount, 5); $t++) {
+                    $opStart = microtime(true);
+                    try {
+                        $dto = LoginDTO::fromArray([
+                            'email'    => $simTeacherEmail,
+                            'password' => $simPassword,
+                        ]);
+                        $res = $this->authService->login($dto);
+                        if (empty($res['token'])) {
+                            $errors++;
+                        }
+                    } catch (\Throwable $e) {
                         $errors++;
                     }
-                } catch (\Throwable $e) {
-                    $errors++;
+                    $latencies[] = (microtime(true) - $opStart) * 1000;
+                    $operationCounts['auth_login']++;
+                    $totalOperations++;
                 }
-                $latencies[] = (microtime(true) - $opStart) * 1000;
-                $operationCounts['auth_login']++;
-                $totalOperations++;
             }
-        }
 
         // 2. Simulación de navegación concurrente de cursos y lecciones
         for ($i = 0; $i < ($studentsCount * $cycles); $i++) {
@@ -174,6 +191,10 @@ class LoadSimulationService
                 $operationCounts['student_detail']++;
                 $totalOperations++;
             }
+        }
+        } finally {
+            $demoStudent->delete();
+            $demoTeacher->delete();
         }
 
         $globalDuration = microtime(true) - $globalStartTime;

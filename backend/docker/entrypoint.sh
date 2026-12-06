@@ -7,21 +7,22 @@ PORT=${PORT:-8000}
 echo "Configurando puerto Nginx en $PORT..."
 sed -i "s/PORT_PLACEHOLDER/$PORT/g" /etc/nginx/http.d/default.conf
 
-# Permisos para storage y caché
 mkdir -p storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs bootstrap/cache
-chmod -R 777 storage bootstrap/cache
+chmod -R 775 storage bootstrap/cache
 
 if [ "$APP_ENV" = "production" ]; then
     echo "Optimizando configuración, rutas y vistas..."
-    php artisan config:cache || true
-    php artisan route:cache || true
-    php artisan view:cache || true
+    php artisan config:cache
+    php artisan route:cache
+    php artisan view:cache
 fi
 
-if [ -n "$DB_HOST" ] || [ -n "$DATABASE_URL" ]; then
-    echo "Ejecutando migraciones de base de datos..."
-    php artisan migrate --force || echo "Aviso: No se pudieron ejecutar migraciones automáticas al iniciar."
+# Las migraciones en despliegue deben ejecutarse en preDeployCommand / release phase.
+# Solo se ejecutan en arranque si se habilita explícitamente RUN_MIGRATIONS_ON_BOOT=true.
+if [ "${RUN_MIGRATIONS_ON_BOOT:-false}" = "true" ]; then
+    echo "Ejecutando migraciones explícitas de arranque..."
+    php artisan migrate --force
 fi
 
-echo "Iniciando Nginx y PHP-FPM en puerto $PORT..."
+echo "Iniciando Nginx, PHP-FPM y procesos configurados en puerto $PORT..."
 exec "$@"

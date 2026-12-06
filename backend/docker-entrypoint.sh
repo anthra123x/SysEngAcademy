@@ -15,10 +15,9 @@ if [ "$APP_ENV" = "production" ]; then
     php artisan view:cache || true
 fi
 
-# Ejecutar migraciones pendientes de forma segura si la BD está disponible
-if [ -n "$DB_HOST" ] || [ -n "$DATABASE_URL" ]; then
+if [ "${RUN_MIGRATIONS_ON_BOOT:-false}" = "true" ]; then
     echo "Ejecutando migraciones de base de datos..."
-    php artisan migrate --force || echo "Aviso: No se pudieron ejecutar migraciones automáticas al iniciar."
+    php artisan migrate --force
 fi
 
 echo "Iniciando servidor web en el puerto ${PORT:-8000}..."

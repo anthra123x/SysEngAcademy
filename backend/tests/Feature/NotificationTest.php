@@ -4,11 +4,12 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use App\Models\Notification;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class NotificationTest extends TestCase
 {
+    use DatabaseTransactions;
     public function test_user_can_fetch_notifications_and_sync_achievements()
     {
         $user = User::factory()->create(['xp' => 500]);

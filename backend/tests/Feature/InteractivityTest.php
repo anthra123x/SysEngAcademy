@@ -252,11 +252,11 @@ class InteractivityTest extends TestCase
             }
         }
 
-        // Variabilidad determinista: al menos las preguntas u opciones difieren entre cuentas
+        // Variabilidad determinista: el orden de preguntas o de opciones difiere entre cuentas
         $idsA = array_column($questionsA, 'id');
         $idsB = array_column($questionsB, 'id');
-        $answersA = array_column($questionsA[0]['answers'], 'id');
-        $answersB = array_column($questionsB[0]['answers'], 'id');
+        $answersA = array_map(fn ($q) => array_column($q['answers'], 'id'), $questionsA);
+        $answersB = array_map(fn ($q) => array_column($q['answers'], 'id'), $questionsB);
 
         $hasVariation = ($idsA !== $idsB) || ($answersA !== $answersB);
         $this->assertTrue($hasVariation, 'El orden de preguntas u opciones debe variar según el usuario');
@@ -284,7 +284,11 @@ class InteractivityTest extends TestCase
                 'choices' => [['message' => ['content' => '¡Hola! Soy Byte. Claro, te explico el contenido de la lección.']]],
             ]),
         ]);
-        config(['ai.provider' => 'openrouter']);
+        config([
+            'ai.provider' => 'openrouter',
+            'ai.api_key' => 'test-fake-openrouter-key',
+            'ai.system_prompt' => 'Eres un asistente experto en programación para estudiantes de Ingeniería de Sistemas.',
+        ]);
 
         $suffix = uniqid();
         $course = $this->makeCourse($suffix);
@@ -320,7 +324,11 @@ class InteractivityTest extends TestCase
                 'choices' => [['message' => ['content' => $raw]]],
             ]),
         ]);
-        config(['ai.provider' => 'openrouter']);
+        config([
+            'ai.provider' => 'openrouter',
+            'ai.api_key' => 'test-fake-openrouter-key',
+            'ai.system_prompt' => 'Eres un asistente experto en programación para estudiantes de Ingeniería de Sistemas.',
+        ]);
 
         $suffix = uniqid();
         $course = $this->makeCourse($suffix);
