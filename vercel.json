@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "BUN_BIN=$(command -v bun || true); if ! \"$BUN_BIN\" --version 2>/dev/null | grep -qE '^1\\.[4-9]\\.'; then npm install --no-save --prefix /tmp/bun14 bun@1.4.5 && BUN_BIN=/tmp/bun14/node_modules/.bin/bun; fi && cd frontend && \"$BUN_BIN\" install --frozen-lockfile && \"$BUN_BIN\" run build && rm -rf ../browser && mkdir -p ../browser && cp -r dist/frontend/browser/* ../browser/",
+  "buildCommand": "npm run build",
   "outputDirectory": "browser",
   "routes": [
     {
