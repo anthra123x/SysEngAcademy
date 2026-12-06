@@ -4,7 +4,9 @@ services:
     runtime: docker
     dockerfilePath: backend/Dockerfile
     dockerContext: backend
-    plan: free
+    plan: starter
+    healthCheckPath: /api/health
+    preDeployCommand: php artisan migrate --force
     envVars:
       - key: APP_NAME
         value: "SysEng Academy API"
@@ -12,44 +14,83 @@ services:
         value: production
       - key: APP_DEBUG
         value: "false"
+      - key: APP_URL
+        value: https://www.sysengacademy.site
+      - key: APP_LOCALE
+        value: es
+      - key: APP_FALLBACK_LOCALE
+        value: es
       - key: APP_KEY
         generateValue: true
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_TTL
+        value: "60"
+      - key: JWT_REFRESH_TTL
+        value: "10080"
+      - key: LOG_CHANNEL
+        value: stderr
+      - key: LOG_LEVEL
+        value: warning
       - key: DB_CONNECTION
         value: pgsql
       - key: DB_HOST
-        value: ep-bitter-fog-b5ngref9-pooler.c-7.us-east-2.aws.neon.tech
+        sync: false
       - key: DB_PORT
         value: "5432"
       - key: DB_DATABASE
-        value: neondb
+        sync: false
       - key: DB_USERNAME
-        value: neondb_owner
+        sync: false
       - key: DB_PASSWORD
         sync: false
       - key: DB_SSLMODE
         value: require
+      - key: REDIS_CLIENT
+        value: phpredis
+      - key: REDIS_URL
+        sync: false
+      - key: SESSION_DRIVER
+        value: cookie
+      - key: SESSION_ENCRYPT
+        value: "true"
+      - key: QUEUE_CONNECTION
+        value: database
+      - key: ENABLE_WORKERS
+        value: "true"
+      - key: RUN_MIGRATIONS_ON_BOOT
+        value: "false"
+      - key: MAIL_MAILER
+        value: resend
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM_ADDRESS
+        value: noreply@sysengacademy.site
+      - key: MAIL_FROM_NAME
+        value: "SysEng Academy"
       - key: AI_PROVIDER
         value: openrouter
       - key: AI_API_KEY
         sync: false
+      - key: SANDBOX_ENGINE_PROVIDER
+        value: piston
+      - key: SANDBOX_ENGINE_URL
+        sync: false
+      - key: SANDBOX_API_KEY
+        sync: false
       - key: GITHUB_CLIENT_ID
-        value: Ov23liaGFMbw7ABOai7u
+        sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
       - key: GITHUB_REDIRECT_URI
         value: https://www.sysengacademy.site/api/auth/github/callback
       - key: GOOGLE_CLIENT_ID
-        value: 314182861423-0bodo7ijvgl1eno6h6ff8mnn0t4rfi4t.apps.googleusercontent.com
+        sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
       - key: GOOGLE_REDIRECT_URI
         value: https://www.sysengacademy.site/api/auth/google/callback
-      - key: SESSION_ENCRYPT
-        value: "true"
-      - key: CACHE_STORE
-        value: database
-      - key: QUEUE_CONNECTION
-        value: database
       - key: FRONTEND_URL
         value: https://www.sysengacademy.site
-
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://www.sysengacademy.site,https://sysengacademy.site
