@@ -32,7 +32,15 @@ return [
 
     'jwt_secret' => env('JWT_SECRET'),
 
-    'jwt_ttl' => (int) env('JWT_TTL', 10080),
+    'jwt_ttl' => (int) env('JWT_TTL', 60),
+
+    'jwt_refresh_ttl' => (int) env('JWT_REFRESH_TTL', 10080),
+
+    'jwt_audience' => env('JWT_AUDIENCE', 'sysengacademy-spa'),
+
+    'cookie_access_name' => 'syseng_token',
+
+    'cookie_refresh_name' => 'syseng_refresh',
 
     /*
     |--------------------------------------------------------------------------

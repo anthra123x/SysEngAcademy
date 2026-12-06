@@ -1,6 +1,7 @@
 # Dependencies & build
 node_modules/
 dist/
+/browser/
 vendor/
 .angular/
 
@@ -30,7 +31,8 @@ backend/database/verify_seed.php
 backend/database/seeders/populate_learning_path_courses.php
 frontend/package-lock.json
 *.lock
-bun.lock
+!backend/composer.lock
+!frontend/bun.lock
 bun.lockb
 .vercel
 .env*

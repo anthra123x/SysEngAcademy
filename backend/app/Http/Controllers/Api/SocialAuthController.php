@@ -4,71 +4,127 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Modules\Auth\Services\SocialAuthService;
+use App\Services\AuthTokenService;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
+use RuntimeException;
 
 class SocialAuthController extends Controller
 {
+    private const BINDING_COOKIE_NAME = 'syseng_oauth_bind';
+
     public function __construct(
         protected SocialAuthService $socialAuthService
     ) {}
 
     /**
-     * Redirige hacia el proveedor OAuth o retorna la URL para popups en el frontend.
+     * Genera la redirección OAuth firmada y vinculada a cookie HttpOnly de navegador.
      */
-    public function redirect(Request $request, string $provider): JsonResponse|\Illuminate\Http\RedirectResponse
+    public function redirect(Request $request, string $provider): JsonResponse|RedirectResponse
     {
-        $scopeType = $request->query('scope_type'); // 'public_repo', 'repo', o null
-        $user = $request->user();
+        $scopeType = $request->query('scope_type');
+        $mode = $request->query('mode', 'redirect') === 'popup' ? 'popup' : 'redirect';
+        $explicitLink = filter_var($request->query('intent') === 'link' || $request->query('link') === 'true', FILTER_VALIDATE_BOOLEAN);
 
-        $targetUrl = $this->socialAuthService->getRedirectUrl($provider, $scopeType, $user);
+        $user = $request->user('jwt') ?: $request->user('sanctum');
+
+        if ($explicitLink && !$user) {
+            return response()->json([
+                'message' => 'Debes tener una sesión activa para vincular una cuenta social.',
+            ], 401);
+        }
+
+        try {
+            $started = $this->socialAuthService->startOAuthRedirect(
+                provider: $provider,
+                scopeType: is_string($scopeType) ? $scopeType : null,
+                currentUser: $user,
+                mode: $mode,
+                explicitLink: $explicitLink || ($user !== null && in_array($scopeType, ['repo', 'public_repo'], true))
+            );
+        } catch (RuntimeException $e) {
+            Log::warning("OAuth redirect configuration error ({$provider}): {$e->getMessage()}");
+
+            return response()->json([
+                'success' => false,
+                'message' => 'La autenticación con ' . ucfirst($provider) . ' no está disponible temporalmente.',
+            ], 503);
+        }
+
+        $bindingCookie = cookie(
+            name: self::BINDING_COOKIE_NAME,
+            value: $started['binding_secret'],
+            minutes: 10,
+            path: '/api/auth',
+            domain: null,
+            secure: AuthTokenService::shouldUseSecureCookie($request),
+            httpOnly: true,
+            raw: false,
+            sameSite: 'lax'
+        );
 
         if ($request->wantsJson() || $request->query('json') === 'true') {
             return response()->json([
                 'provider' => $provider,
-                'url' => $targetUrl,
-            ]);
+                'url' => $started['url'],
+            ])->withCookie($bindingCookie);
         }
 
-        return redirect()->away($targetUrl);
+        return redirect()->away($started['url'])->withCookie($bindingCookie);
     }
 
     /**
-     * Endpoint API para intercambio directo de código OAuth (llamado desde el frontend SPA en Vercel).
+     * Endpoint API para intercambio directo (restringido al mismo flujo firmado HMAC + binding cookie).
+     * Nunca expone detalles internos de excepciones en la respuesta HTTP.
      */
     public function exchange(Request $request, string $provider): JsonResponse
     {
         $code = (string) $request->input('code');
         $state = (string) $request->input('state');
-        $redirectUri = (string) $request->input('redirect_uri');
+        $bindingCookie = $request->cookies->get(self::BINDING_COOKIE_NAME);
 
-        if (empty($code)) {
+        if ($code === '' || $state === '') {
             return response()->json([
                 'success' => false,
-                'message' => 'El código de autorización OAuth es obligatorio.',
+                'message' => 'La solicitud de autorización OAuth está incompleta.',
             ], 422);
         }
 
         try {
-            $result = $this->socialAuthService->handleCallback($provider, $state, $redirectUri ?: null);
+            $result = $this->socialAuthService->handleCallback($provider, $state, is_string($bindingCookie) ? $bindingCookie : null);
 
             return response()->json([
                 'success' => true,
-                'token' => $result['token'],
+                'authenticated' => true,
                 'user' => $result['user'],
                 'has_repo_scope' => $result['has_repo_scope'] ?? false,
-            ]);
-        } catch (\Throwable $e) {
+            ])
+                ->withCookie(AuthTokenService::makeAccessCookie($result['token'], $request))
+                ->withCookie(AuthTokenService::makeRefreshCookie($result['refresh_token'], $request))
+                ->withCookie($this->forgetBindingCookie($request));
+        } catch (InvalidArgumentException $e) {
+            Log::warning("OAuth exchange validation rejected ({$provider}): {$e->getMessage()}");
+
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage() ?: 'No se pudo verificar la autorización con el proveedor.',
-            ], 400);
+                'message' => 'La sesión de autorización OAuth no es válida o expiró.',
+            ], 400)->withCookie($this->forgetBindingCookie($request));
+        } catch (\Throwable $e) {
+            Log::warning("OAuth exchange failure ({$provider}): {$e->getMessage()}");
+
+            return response()->json([
+                'success' => false,
+                'message' => $this->mapPublicErrorMessage($provider, $e),
+            ], 400)->withCookie($this->forgetBindingCookie($request));
         }
     }
 
     /**
-     * Procesa el retorno del proveedor OAuth y despacha los datos al frontend.
+     * Procesa el retorno del proveedor OAuth, emite cookies HttpOnly y despacha el evento al SPA.
      */
     public function callback(Request $request, string $provider): Response|JsonResponse
     {
@@ -76,24 +132,31 @@ class SocialAuthController extends Controller
             return $this->exchange($request, $provider);
         }
 
-        $frontendUrl = rtrim(config('app.frontend_url') ?: env('FRONTEND_URL', 'https://www.sysengacademy.site'), '/');
+        $frontendUrl = rtrim((string) config('app.frontend_url', 'https://www.sysengacademy.site'), '/');
+        if ($frontendUrl === '') {
+            $frontendUrl = 'https://www.sysengacademy.site';
+        }
+        $targetOrigin = $this->extractOrigin($frontendUrl) ?: 'https://www.sysengacademy.site';
+
         $state = (string) $request->query('state', $request->input('state', ''));
-        $redirectUri = (string) $request->input('redirect_uri', '');
+        $bindingCookie = $request->cookies->get(self::BINDING_COOKIE_NAME);
 
         try {
-            $result = $this->socialAuthService->handleCallback($provider, $state, $redirectUri ?: null);
+            $result = $this->socialAuthService->handleCallback(
+                $provider,
+                $state,
+                is_string($bindingCookie) ? $bindingCookie : null
+            );
 
             $payloadJson = json_encode([
                 'type' => 'SYSENG_OAUTH_SUCCESS',
                 'provider' => $provider,
-                'token' => $result['token'],
-                'user' => $result['user'],
                 'has_repo_scope' => $result['has_repo_scope'] ?? false,
-            ]);
+            ], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
 
-            $redirectUrl = "{$frontendUrl}/?token=" . urlencode($result['token']) . "&provider={$provider}";
+            $originJson = json_encode($targetOrigin, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+            $redirectUrlJson = json_encode("{$frontendUrl}/?auth=success&provider={$provider}", JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
 
-            // Despacho transparente sin interfaz intermedia visible (0ms delay)
             $html = <<<HTML
 <!DOCTYPE html>
 <html>
@@ -105,11 +168,12 @@ class SocialAuthController extends Controller
     <script>
         (function() {
             var payload = {$payloadJson};
-            var redirectUrl = "{$redirectUrl}";
+            var targetOrigin = {$originJson};
+            var redirectUrl = {$redirectUrlJson};
 
             if (window.opener && !window.opener.closed) {
                 try {
-                    window.opener.postMessage(payload, "{$frontendUrl}");
+                    window.opener.postMessage(payload, targetOrigin);
                 } catch(e) {}
                 window.close();
             } else {
@@ -121,25 +185,22 @@ class SocialAuthController extends Controller
 </html>
 HTML;
 
-            return response($html, 200, ['Content-Type' => 'text/html']);
+            return response($html, 200, ['Content-Type' => 'text/html'])
+                ->withCookie(AuthTokenService::makeAccessCookie($result['token'], $request))
+                ->withCookie(AuthTokenService::makeRefreshCookie($result['refresh_token'], $request))
+                ->withCookie($this->forgetBindingCookie($request));
         } catch (\Throwable $e) {
-            $rawMsg = $e->getMessage() ?: '';
-            if (str_contains($rawMsg, 'invalid_grant')) {
-                $errorMessage = 'La sesión de autorización con ' . ucfirst($provider) . ' expiró o no es válida. Por favor, intenta de nuevo.';
-            } elseif (str_contains($rawMsg, 'access_denied')) {
-                $errorMessage = 'Has cancelado el inicio de sesión con ' . ucfirst($provider) . '.';
-            } elseif (str_contains($rawMsg, 'redirect_uri_mismatch')) {
-                $errorMessage = 'La URL de retorno no coincide con la configurada en el proveedor.';
-            } else {
-                $errorMessage = 'No se pudo completar la autenticación con ' . ucfirst($provider) . '. Inténtalo nuevamente.';
-            }
+            Log::warning("OAuth callback error ({$provider}): {$e->getMessage()}");
+            $errorMessage = $this->mapPublicErrorMessage($provider, $e);
 
             $errorJson = json_encode([
                 'type' => 'SYSENG_OAUTH_ERROR',
                 'provider' => $provider,
                 'message' => $errorMessage,
-            ]);
-            $loginErrorUrl = "{$frontendUrl}/auth/login?error=" . urlencode($errorMessage);
+            ], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+
+            $originJson = json_encode($targetOrigin, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+            $loginErrorUrlJson = json_encode("{$frontendUrl}/auth/login?error=" . urlencode($errorMessage), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
 
             $html = <<<HTML
 <!DOCTYPE html>
@@ -152,11 +213,12 @@ HTML;
     <script>
         (function() {
             var errorData = {$errorJson};
-            var loginErrorUrl = "{$loginErrorUrl}";
+            var targetOrigin = {$originJson};
+            var loginErrorUrl = {$loginErrorUrlJson};
 
             if (window.opener && !window.opener.closed) {
                 try {
-                    window.opener.postMessage(errorData, "{$frontendUrl}");
+                    window.opener.postMessage(errorData, targetOrigin);
                 } catch(e) {}
                 window.close();
             } else {
@@ -167,7 +229,9 @@ HTML;
 </body>
 </html>
 HTML;
-            return response($html, 400, ['Content-Type' => 'text/html']);
+
+            return response($html, 400, ['Content-Type' => 'text/html'])
+                ->withCookie($this->forgetBindingCookie($request));
         }
     }
 
@@ -222,7 +286,6 @@ HTML;
     {
         $user = $request->user();
 
-        // Validar que el usuario no se quede sin acceso si no tiene contraseña ni otro proveedor
         $remainingSocials = $user->socialAccounts()->where('provider', '!=', $provider)->count();
         $hasPassword = !empty($user->password);
 
@@ -238,5 +301,57 @@ HTML;
             'success' => true,
             'message' => "La cuenta de {$provider} ha sido desvinculada exitosamente.",
         ]);
+    }
+
+    private function mapPublicErrorMessage(string $provider, \Throwable $e): string
+    {
+        if ($e instanceof InvalidArgumentException) {
+            return $e->getMessage();
+        }
+
+        $raw = $e->getMessage() ?: '';
+        $providerLabel = ucfirst($provider);
+
+        if (str_contains($raw, 'invalid_grant')) {
+            return "La sesión de autorización con {$providerLabel} expiró o no es válida. Intenta nuevamente.";
+        }
+        if (str_contains($raw, 'access_denied')) {
+            return "Has cancelado el inicio de sesión con {$providerLabel}.";
+        }
+        if (str_contains($raw, 'redirect_uri_mismatch')) {
+            return 'La URL de retorno no coincide con la configurada en el proveedor.';
+        }
+
+        return "No se pudo completar la autenticación con {$providerLabel}. Inténtalo nuevamente.";
+    }
+
+    private function forgetBindingCookie(Request $request): \Symfony\Component\HttpFoundation\Cookie
+    {
+        return cookie(
+            name: self::BINDING_COOKIE_NAME,
+            value: '',
+            minutes: -60,
+            path: '/api/auth',
+            domain: null,
+            secure: AuthTokenService::shouldUseSecureCookie($request),
+            httpOnly: true,
+            raw: false,
+            sameSite: 'lax'
+        );
+    }
+
+    private function extractOrigin(string $url): ?string
+    {
+        $parts = parse_url(trim($url));
+        if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+            return null;
+        }
+
+        $origin = $parts['scheme'] . '://' . $parts['host'];
+        if (!empty($parts['port'])) {
+            $origin .= ':' . $parts['port'];
+        }
+
+        return $origin;
     }
 }

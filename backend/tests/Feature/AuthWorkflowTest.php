@@ -3,12 +3,12 @@
 namespace Tests\Feature;
 
 use App\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class AuthWorkflowTest extends TestCase
 {
-    use \Illuminate\Foundation\Testing\DatabaseTransactions;
+    use DatabaseTransactions;
 
     public function test_user_can_register_successfully(): void
     {
@@ -38,6 +38,7 @@ class AuthWorkflowTest extends TestCase
         ]);
 
         $response->assertStatus(201)
+            ->assertJsonMissingPath('token')
             ->assertJsonStructure([
                 'user' => [
                     'id',
@@ -47,13 +48,16 @@ class AuthWorkflowTest extends TestCase
                     'email_verified_at',
                     'xp',
                 ],
-                'token',
+                'authenticated',
                 'verification_required',
                 'message',
             ])
+            ->assertJsonPath('authenticated', true)
             ->assertJsonPath('user.role', 'student')
             ->assertJsonPath('user.xp', 50)
-            ->assertJsonPath('verification_required', false);
+            ->assertJsonPath('verification_required', false)
+            ->assertCookie('syseng_token')
+            ->assertCookie('syseng_refresh');
 
         $this->assertDatabaseHas('users', [
             'email' => $email,
@@ -152,8 +156,12 @@ class AuthWorkflowTest extends TestCase
         ]);
 
         $response->assertOk()
-            ->assertJsonStructure(['user', 'token'])
-            ->assertJsonPath('user.email', $email);
+            ->assertJsonMissingPath('token')
+            ->assertJsonStructure(['authenticated', 'user'])
+            ->assertJsonPath('authenticated', true)
+            ->assertJsonPath('user.email', $email)
+            ->assertCookie('syseng_token')
+            ->assertCookie('syseng_refresh');
 
         // Login con contraseña errónea
         $failResponse = $this->postJson('/api/auth/login', [

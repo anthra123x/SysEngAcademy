@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use App\Auth\JwtGuard;
+use App\Services\AuthTokenService;
 use Firebase\JWT\JWT;
 use Illuminate\Contracts\Auth\UserProvider;
 use Illuminate\Http\Request;
@@ -12,32 +13,35 @@ use Tests\TestCase;
 
 /**
  * Tests del guard JWT stateless. No requieren BD: cubren la validación
- * de firma, la blacklist de logout y la regresión del singleton (un guard
- * reutilizado en el mismo proceso debe revalidar el token en cada llamada).
+ * de firma, iss/aud, cookies HttpOnly, blacklist de logout, revocación
+ * global y la regresión del singleton.
  */
 class JwtGuardTest extends TestCase
 {
-    protected function makeToken(int $userId = 999): array
+    protected function makeToken(int $userId = 999, array $overrides = []): array
     {
         $now = time();
 
-        $payload = [
-            'iss' => config('app.url'),
+        $payload = array_merge([
+            'iss' => AuthTokenService::issuer(),
+            'aud' => AuthTokenService::audience(),
+            'typ' => 'access',
             'sub' => $userId,
             'role' => 'student',
             'name' => 'Estudiante Test',
             'email' => 'test@example.com',
             'iat' => $now,
+            'iat_ms' => (int) round(microtime(true) * 1000),
             'exp' => $now + 3600,
             'jti' => 'test-jti-'.uniqid(),
-        ];
+        ], $overrides);
 
-        return [JWT::encode($payload, (string) config('app.key'), 'HS256'), $payload];
+        return [JWT::encode($payload, AuthTokenService::secret(), 'HS256'), $payload];
     }
 
-    protected function makeGuard(string $authorizationHeader): JwtGuard
+    protected function makeGuard(string $authorizationHeader, array $cookies = []): JwtGuard
     {
-        $request = Request::create('/api/test', 'GET', [], [], [], [
+        $request = Request::create('/api/test', 'GET', [], $cookies, [], [
             'HTTP_AUTHORIZATION' => $authorizationHeader,
         ]);
 
@@ -119,5 +123,54 @@ class JwtGuardTest extends TestCase
         // Request 2 con el MISMO guard: debe revalidar y rechazar
         $this->assertNull($guard->user());
         $this->assertFalse($guard->check());
+    }
+
+    public function test_autentica_mediante_cookie_httponly(): void
+    {
+        Cache::flush();
+        [$token] = $this->makeToken(999);
+
+        Cache::put('jwt.user.999', [
+            'id' => 999, 'name' => 'Test', 'email' => 'test@example.com', 'role' => 'student',
+        ], 300);
+
+        $guard = $this->makeGuard('', [AuthTokenService::accessCookieName() => $token]);
+
+        $this->assertNotNull($guard->user());
+        $this->assertTrue($guard->check());
+        $this->assertTrue($guard->authenticatedViaCookie());
+    }
+
+    public function test_rechaza_issuer_y_audience_invalidos(): void
+    {
+        Cache::flush();
+        Cache::put('jwt.user.999', [
+            'id' => 999, 'name' => 'Test', 'email' => 'test@example.com', 'role' => 'student',
+        ], 300);
+
+        [$wrongIss] = $this->makeToken(999, ['iss' => 'https://evil.example']);
+        $this->assertNull($this->makeGuard("Bearer {$wrongIss}")->user());
+
+        [$wrongAud] = $this->makeToken(999, ['aud' => 'other-app']);
+        $this->assertNull($this->makeGuard("Bearer {$wrongAud}")->user());
+    }
+
+    public function test_rechaza_token_tras_revocacion_global_de_usuario(): void
+    {
+        Cache::flush();
+        Cache::put('jwt.user.999', [
+            'id' => 999, 'name' => 'Test', 'email' => 'test@example.com', 'role' => 'student',
+        ], 300);
+
+        [$oldToken] = $this->makeToken(999);
+        $this->assertNotNull($this->makeGuard("Bearer {$oldToken}")->user());
+
+        AuthTokenService::revokeAllForUser(999);
+
+        Cache::put('jwt.user.999', [
+            'id' => 999, 'name' => 'Test', 'email' => 'test@example.com', 'role' => 'student',
+        ], 300);
+
+        $this->assertNull($this->makeGuard("Bearer {$oldToken}")->user());
     }
 }

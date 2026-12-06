@@ -118,10 +118,12 @@ class AuthService
         }
 
         $token = AuthTokenService::issue($user);
+        $refreshToken = AuthTokenService::issueRefreshToken($user);
 
         return [
             'user'                  => $user,
             'token'                 => $token,
+            'refresh_token'         => $refreshToken,
             'verification_required' => false,
             'message'               => '¡Cuenta verificada y creada exitosamente! Bienvenido a SysEng Academy.',
         ];
@@ -202,10 +204,12 @@ class AuthService
         }
 
         $token = AuthTokenService::issue($user);
+        $refreshToken = AuthTokenService::issueRefreshToken($user);
 
         return [
-            'user'  => $user,
-            'token' => $token,
+            'user'          => $user,
+            'token'         => $token,
+            'refresh_token' => $refreshToken,
         ];
     }
 
@@ -252,15 +256,30 @@ class AuthService
     }
 
     /**
-     * Cierra la sesión invalidando el token JWT.
+     * Cierra la sesión invalidando el token JWT y el refresh token asociado.
      */
-    public function logout(): array
+    public function logout(?string $refreshToken = null): array
     {
-        if ($jwt = Auth::guard('jwt')->token()) {
+        $guard = Auth::guard('jwt');
+        if (method_exists($guard, 'rawToken')) {
+            if ($jwt = $guard->rawToken()) {
+                AuthTokenService::blacklist($jwt);
+            }
+        } elseif ($jwt = $guard->token()) {
             AuthTokenService::blacklist($jwt);
         }
 
+        AuthTokenService::revokeRefreshToken($refreshToken);
+
         return ['message' => 'Sesión cerrada correctamente.'];
+    }
+
+    /**
+     * Rota el token de refresh y emite nuevos JWT + refresh token.
+     */
+    public function refresh(?string $rawRefreshToken): ?array
+    {
+        return AuthTokenService::rotateRefreshToken($rawRefreshToken);
     }
 
     /**
@@ -398,6 +417,7 @@ class AuthService
             $user->save();
             Cache::forget("password_reset_code_{$user->id}");
             Cache::forget("password_reset_code_{$cleanEmail}");
+            AuthTokenService::revokeAllForUser((int) $user->id);
 
             TransactionalMailService::send(
                 toEmail: $user->email,
@@ -435,7 +455,10 @@ class AuthService
         $dbUser->password = Hash::make($newPassword);
         $dbUser->save();
 
-        Cache::forget("jwt.user.{$dbUser->id}");
+        AuthTokenService::revokeAllForUser((int) $dbUser->id);
+
+        $newToken = AuthTokenService::issue($dbUser);
+        $newRefresh = AuthTokenService::issueRefreshToken($dbUser);
 
         TransactionalMailService::send(
             toEmail: $dbUser->email,
@@ -449,8 +472,10 @@ class AuthService
         );
 
         return [
-            'message' => 'Contraseña actualizada exitosamente.',
-            'user'    => $dbUser,
+            'message'       => 'Contraseña actualizada exitosamente.',
+            'user'          => $dbUser,
+            'token'         => $newToken,
+            'refresh_token' => $newRefresh,
         ];
     }
 

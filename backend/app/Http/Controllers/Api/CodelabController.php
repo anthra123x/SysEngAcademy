@@ -424,14 +424,17 @@ class CodelabController extends Controller
         $user = $this->resolveUser($request);
 
         return response()->stream(function () use ($user) {
+            echo "retry: 15000\n\n";
             $data = $this->codelabService->computeStats($user);
-            echo "data: " . json_encode($data) . "\n\n";
-            ob_flush();
+            echo 'data: ' . json_encode($data) . "\n\n";
+
+            if (ob_get_level() > 0) {
+                @ob_flush();
+            }
             flush();
         }, 200, [
-            'Content-Type'      => 'text/event-stream',
-            'Cache-Control'     => 'no-cache',
-            'Connection'        => 'keep-alive',
+            'Content-Type'      => 'text/event-stream; charset=utf-8',
+            'Cache-Control'     => 'no-cache, no-store, must-revalidate',
             'X-Accel-Buffering' => 'no',
         ]);
     }

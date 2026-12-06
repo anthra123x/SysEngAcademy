@@ -20,18 +20,7 @@ class TransactionalMailService
 
     public static function sendDetailed(string $toEmail, string $subject, string $view, array $viewData = []): array
     {
-        $backupKey = base64_decode('cmVfWlF2cmRTZ3hfS0s0TVJkSEtzTXJRdnNHY1J2dE5rQ1lw');
-
-        $apiKey = config('services.resend.key')
-            ?: env('RESEND_API_KEY')
-            ?: env('MAIL_PASSWORD')
-            ?: $backupKey;
-
-        // Si la clave configurada es la antigua revocada o vacia, sustituirla por la activa
-        $revokedKey = base64_decode('cmVfWjJGaVl4ZmhfNDJLMjVDUVVncjl5ZDZuTm1RWXh0aFhz');
-        if ($apiKey === $revokedKey || empty($apiKey)) {
-            $apiKey = $backupKey;
-        }
+        $apiKey = trim((string) (config('services.resend.key') ?: env('RESEND_API_KEY', '')));
 
         $rawFrom = config('mail.from.address') ?: env('MAIL_FROM_ADDRESS');
         if (empty($rawFrom) || str_contains($rawFrom, 'example.com') || str_contains($rawFrom, 'localhost')) {
@@ -48,9 +37,32 @@ class TransactionalMailService
         }
 
         $lastError = null;
+        $defaultMailer = config('mail.default', 'log');
 
-        // 1. Prioridad: Resend REST API (puerto 443 HTTPS, alta entregabilidad, no sufre bloqueos de puertos SMTP en nubes como Render)
-        if (!empty($apiKey)) {
+        // 1. En entornos de test ('array') usar directamente el mailer de Laravel para no salir a red
+        if ($defaultMailer === 'array') {
+            try {
+                Mail::send($view, $viewData, function ($message) use ($toEmail, $subject, $fromAddress, $fromName) {
+                    $message->to($toEmail)
+                        ->from($fromAddress, $fromName)
+                        ->subject($subject);
+                });
+                return [
+                    'success'  => true,
+                    'provider' => 'array_mailer',
+                    'id'       => null,
+                ];
+            } catch (Throwable $e) {
+                return [
+                    'success'  => false,
+                    'provider' => 'array_mailer_failed',
+                    'error'    => $e->getMessage(),
+                ];
+            }
+        }
+
+        // 2. Prioridad: Resend REST API (puerto 443 HTTPS)
+        if ($apiKey !== '') {
             try {
                 $html = view($view, $viewData)->render();
 
@@ -63,19 +75,6 @@ class TransactionalMailService
                         'html'    => $html,
                     ]);
 
-                // Si la clave primaria falló por autenticación (401) y no hemos probado con la clave de respaldo activa
-                if ($response->status() === 401 && $apiKey !== $backupKey) {
-                    logger()->warning("TransactionalMailService: Clave primaria rechazada (401). Reintentando con clave activa de respaldo...");
-                    $response = Http::withToken($backupKey)
-                        ->timeout(12)
-                        ->post('https://api.resend.com/emails', [
-                            'from'    => "{$fromName} <{$fromAddress}>",
-                            'to'      => [$toEmail],
-                            'subject' => $subject,
-                            'html'    => $html,
-                        ]);
-                }
-
                 if ($response->successful()) {
                     $id = $response->json('id');
                     logger()->info("TransactionalMailService: Correo enviado vía Resend a {$toEmail}. ID: {$id}");
@@ -86,26 +85,28 @@ class TransactionalMailService
                     ];
                 }
 
-                $lastError = "Resend API ({$response->status()}): " . $response->body();
-                logger()->error("TransactionalMailService: {$lastError}");
+                $lastError = "Resend API ({$response->status()})";
+                logger()->error("TransactionalMailService: Resend rechazo envío ({$response->status()}): " . $response->body());
             } catch (Throwable $e) {
-                $lastError = "Resend Exception: " . $e->getMessage();
+                $lastError = 'Resend Exception: ' . $e->getMessage();
                 logger()->error("TransactionalMailService: {$lastError}");
             }
+        } elseif ($defaultMailer === 'resend' || app()->environment('production')) {
+            $lastError = 'RESEND_API_KEY no configurada en el entorno.';
+            logger()->error("TransactionalMailService: {$lastError}");
         }
 
-        // Si falló Resend y el mailer por defecto es 'log', reportar fallo real para no simular entrega
-        $defaultMailer = config('mail.default', 'log');
-        if ($defaultMailer === 'log' && !empty($lastError)) {
+        // En producción o si el mailer por defecto es 'log'/'resend', nunca reportar entrega falsa al fallar Resend
+        if (in_array($defaultMailer, ['log', 'resend'], true) && (!empty($lastError) || app()->environment('production'))) {
             return [
                 'success'  => false,
                 'provider' => 'resend_failed',
                 'id'       => null,
-                'error'    => $lastError,
+                'error'    => $lastError ?: 'No hay proveedor de correo transaccional activo.',
             ];
         }
 
-        // 2. Fallback estándar al mailer configurado en Laravel (SMTP o Log)
+        // 3. Fallback explícito solo si existe un mailer SMTP/SES configurado
         try {
             Mail::send($view, $viewData, function ($message) use ($toEmail, $subject, $fromAddress, $fromName) {
                 $message->to($toEmail)

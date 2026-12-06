@@ -4,10 +4,12 @@ namespace Tests\Feature;
 
 use App\Models\StudentFeedback;
 use App\Models\User;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class StudentFeedbackTest extends TestCase
 {
+    use DatabaseTransactions;
     public function test_teacher_can_send_warning_with_xp_deduction_and_affects_student(): void
     {
         $teacher = User::where('role', 'instructor')->first();

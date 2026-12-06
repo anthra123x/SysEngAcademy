@@ -1,7 +1,7 @@
 import { Injectable, inject, signal, computed } from '@angular/core';
 import { Router } from '@angular/router';
-import { Observable, Observer, throwError } from 'rxjs';
-import { tap, catchError, map } from 'rxjs/operators';
+import { Observable, Observer, throwError, firstValueFrom, of } from 'rxjs';
+import { tap, catchError, map, shareReplay, finalize } from 'rxjs/operators';
 import { ApiService } from './api.service';
 import { User } from '../models';
 
@@ -16,6 +16,17 @@ export class AuthService {
   readonly isAdmin         = computed(() => this._user()?.role === 'admin');
   readonly isInstructor    = computed(() => ['admin','instructor'].includes(this._user()?.role ?? ''));
 
+  private refreshInFlight$: Observable<User> | null = null;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      try {
+        // Limpiar cualquier JWT heredado en localStorage tras migración a cookies HttpOnly
+        localStorage.removeItem('syseng_token');
+      } catch {}
+    }
+  }
+
   private loadUser(): User | null {
     if (typeof window === 'undefined') return null;
     try {
@@ -26,13 +37,35 @@ export class AuthService {
     }
   }
 
+  hasCachedSession(): boolean {
+    return this._user() !== null;
+  }
+
+  async initializeSession(): Promise<void> {
+    if (typeof window === 'undefined') return;
+
+    const params = new URLSearchParams(window.location.search);
+    const returnedFromOAuth = params.get('auth') === 'success';
+    if (!this._user() && !returnedFromOAuth) {
+      return;
+    }
+
+    try {
+      await firstValueFrom(
+        this.fetchMe().pipe(catchError(() => of(null)))
+      );
+    } catch {
+      // Silencioso en arranque
+    }
+  }
+
   requestRegisterCode(data: { name: string; email: string; password: string; password_confirmation: string }) {
     return this.api.post<{ success: boolean; requires_verification: boolean; email: string; message: string }>('/auth/register/request-code', {
       name: data.name.trim(),
       email: data.email.trim().toLowerCase(),
       password: data.password,
       password_confirmation: data.password_confirmation,
-    }, 25000).pipe(
+    }, 30000).pipe(
       catchError(err => {
         const errors = err?.error?.errors;
         const firstField = errors ? (Object.values(errors)[0] as string[])?.[0] : null;
@@ -50,10 +83,10 @@ export class AuthService {
   }
 
   confirmRegister(data: { email: string; code: string }) {
-    return this.api.post<{ user: User; token: string; message: string }>('/auth/register/confirm', {
+    return this.api.post<{ user: User; authenticated?: boolean; message: string }>('/auth/register/confirm', {
       email: data.email.trim().toLowerCase(),
       code: data.code.trim(),
-    }, 25000).pipe(
+    }, 30000).pipe(
       tap(res => this.setSession(res)),
       catchError(err => {
         const message = err?.error?.message || 'Código de activación inválido o expirado. Por favor intenta de nuevo.';
@@ -65,7 +98,7 @@ export class AuthService {
   resendRegisterCode(email: string) {
     return this.api.post<{ success: boolean; message: string }>('/auth/register/resend-code', {
       email: email.trim().toLowerCase(),
-    }, 25000).pipe(
+    }, 30000).pipe(
       catchError(err => {
         const message = err?.error?.message || 'No se pudo reenviar el código. Intenta de nuevo más tarde.';
         return throwError(() => ({ error: { message } }));
@@ -78,10 +111,10 @@ export class AuthService {
   }
 
   login(credentials: { email: string; password: string }) {
-    return this.api.post<{ user: User; token: string }>('/auth/login', {
+    return this.api.post<{ user: User; authenticated?: boolean }>('/auth/login', {
       email: credentials.email,
       password: credentials.password,
-    }, 25000).pipe(
+    }, 30000).pipe(
       tap(res => this.setSession(res)),
       catchError(err => {
         const errors = err?.error?.errors;
@@ -99,13 +132,38 @@ export class AuthService {
     );
   }
 
+  refreshSession(): Observable<User> {
+    if (this.refreshInFlight$) {
+      return this.refreshInFlight$;
+    }
+
+    this.refreshInFlight$ = this.api.post<{ user: User; authenticated?: boolean }>('/auth/refresh', {}).pipe(
+      tap(res => {
+        if (res?.user) {
+          this.setSession({ user: res.user });
+        }
+      }),
+      map(res => res.user),
+      catchError(err => {
+        this.clearSession(false);
+        return throwError(() => err);
+      }),
+      finalize(() => {
+        this.refreshInFlight$ = null;
+      }),
+      shareReplay(1)
+    );
+
+    return this.refreshInFlight$;
+  }
+
   verifyEmail(code: string, email?: string) {
     return this.api
-      .post<{ message: string; user?: User; token?: string }>('/auth/verify-email', { code, email })
+      .post<{ message: string; user?: User }>('/auth/verify-email', { code, email })
       .pipe(
         tap(res => {
-          if (res.user && res.token) {
-            this.setSession({ user: res.user, token: res.token });
+          if (res.user) {
+            this.setSession({ user: res.user });
           }
         }),
         catchError(err => {
@@ -198,10 +256,11 @@ export class AuthService {
     return this.api.get<User>('/auth/me').pipe(
       tap(user => {
         this._user.set(user);
-        localStorage.setItem('syseng_user', JSON.stringify(user));
+        try {
+          localStorage.setItem('syseng_user', JSON.stringify(user));
+        } catch {}
       }),
       catchError(err => {
-        // Si el token expiró o es inválido, limpiar la sesión local
         if (err?.status === 401) {
           this.clearSession(false);
         }
@@ -210,53 +269,21 @@ export class AuthService {
     );
   }
 
-  private setSession(res: { user: User; token: string }) {
-    localStorage.setItem('syseng_token', res.token);
-    localStorage.setItem('syseng_user', JSON.stringify(res.user));
+  private setSession(res: { user: User }) {
+    try {
+      localStorage.removeItem('syseng_token');
+      localStorage.setItem('syseng_user', JSON.stringify(res.user));
+    } catch {}
     this._user.set(res.user);
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('syseng-auth-login', { detail: res }));
+      window.dispatchEvent(new CustomEvent('syseng-auth-login', { detail: { user: res.user } }));
     }
-  }
-
-  handleSocialCallback(res: { user: User; token: string }) {
-    this.setSession(res);
-  }
-
-  exchangeSocialCode(
-    provider: string,
-    code: string,
-    state?: string | null,
-    redirectUri?: string | null
-  ): Observable<{ user: User; token: string; has_repo_scope?: boolean }> {
-    return this.api.post<{
-      success: boolean;
-      token: string;
-      user: User;
-      has_repo_scope?: boolean;
-      message?: string;
-    }>(`/auth/${provider}/exchange`, {
-      code,
-      state: state || undefined,
-      redirect_uri: redirectUri || undefined,
-    }).pipe(
-      map(res => {
-        if (!res.token || !res.user) {
-          throw new Error(res.message || 'Error al obtener la sesión.');
-        }
-        return {
-          user: res.user,
-          token: res.token,
-          has_repo_scope: res.has_repo_scope,
-        };
-      })
-    );
   }
 
   warmupBackend(): void {
     if (typeof window !== 'undefined') {
       try {
-        fetch(`${this.api.baseUrl}/health`, {
+        fetch(`${this.api.baseUrl}/ping`, {
           method: 'GET',
           cache: 'no-store',
           keepalive: true,
@@ -265,68 +292,32 @@ export class AuthService {
     }
   }
 
-  loginWithSocial(provider: 'google' | 'github', scopeType?: 'repo' | 'public_repo'): Observable<{ user: User; token: string; has_repo_scope?: boolean }> {
-    return new Observable((observer: Observer<{ user: User; token: string; has_repo_scope?: boolean }>) => {
+  loginWithSocial(provider: 'google' | 'github', scopeType?: 'repo' | 'public_repo'): Observable<{ user: User; has_repo_scope?: boolean }> {
+    return new Observable((observer: Observer<{ user: User; has_repo_scope?: boolean }>) => {
       if (typeof window === 'undefined') {
         observer.error(new Error('Entorno no disponible.'));
         return;
       }
 
-      // Despertar el backend en Render silenciosamente en segundo plano
-      this.warmupBackend();
-
-      const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-      const callbackUrl = isLocal
-        ? 'http://localhost:8000/api/auth/' + provider + '/callback'
-        : 'https://www.sysengacademy.site/api/auth/' + provider + '/callback';
-
-      // Empaquetar estado para no depender del arranque síncrono del backend en Render
-      const statePayload = {
-        provider,
-        redirect_uri: callbackUrl,
-        user_id: this._user()?.id || null,
-        scope_type: scopeType || null,
-        ts: Date.now(),
-        nonce: Math.random().toString(36).substring(2, 12),
-      };
-      const state = btoa(JSON.stringify(statePayload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-      let directAuthUrl = '';
-      if (provider === 'google') {
-        const googleClientId = '314182861423-0bodo7ijvgl1eno6h6ff8mnn0t4rfi4t.apps.googleusercontent.com';
-        const params = new URLSearchParams({
-          client_id: googleClientId,
-          redirect_uri: callbackUrl,
-          scope: 'openid profile email',
-          response_type: 'code',
-          state: state,
-        });
-        directAuthUrl = `https://accounts.google.com/o/oauth2/auth?${params.toString()}`;
-      } else if (provider === 'github') {
-        const githubClientId = 'Ov23liaGFMbw7ABOai7u';
-        const scopes = scopeType === 'repo' || scopeType === 'public_repo'
-          ? 'read:user user:email public_repo'
-          : 'read:user user:email';
-        const params = new URLSearchParams({
-          client_id: githubClientId,
-          redirect_uri: callbackUrl,
-          scope: scopes,
-          response_type: 'code',
-          state: state,
-        });
-        directAuthUrl = `https://github.com/login/oauth/authorize?${params.toString()}`;
-      } else {
-        const params = scopeType ? `?scope_type=${scopeType}` : '';
-        directAuthUrl = `${this.api.baseUrl}/auth/${provider}/redirect${params}`;
+      const usePopup = window.innerWidth >= 768;
+      const params = new URLSearchParams({
+        mode: usePopup ? 'popup' : 'redirect',
+      });
+      if (scopeType) {
+        params.set('scope_type', scopeType);
+      }
+      if (this.isAuthenticated()) {
+        params.set('intent', 'link');
       }
 
-      // En móviles (< 768px), redirigir directamente sin popup para máxima velocidad
-      if (window.innerWidth < 768) {
-        window.location.href = directAuthUrl;
+      // Flujo OAuth unificado generado y firmado exclusivamente por el backend
+      const authUrl = `${this.api.baseUrl}/auth/${provider}/redirect?${params.toString()}`;
+
+      if (!usePopup) {
+        window.location.href = authUrl;
         return;
       }
 
-      // Configurar dimensiones de la ventana centrada para desktop
       const width = 540;
       const height = 680;
       const left = window.screenX + (window.outerWidth - width) / 2;
@@ -335,25 +326,37 @@ export class AuthService {
 
       let popup: Window | null = null;
       try {
-        // Abrir directamente la URL del proveedor sin intermediarios ni about:blank
-        popup = window.open(directAuthUrl, `syseng_oauth_${provider}`, windowFeatures);
+        popup = window.open(authUrl, `syseng_oauth_${provider}`, windowFeatures);
       } catch {
         popup = null;
       }
 
-      // Si el navegador bloqueó la ventana emergente (ej. Brave Shields), redirigir en la misma pestaña
       if (!popup || popup.closed || typeof popup.closed === 'undefined') {
-        window.location.href = directAuthUrl;
+        window.location.href = `${this.api.baseUrl}/auth/${provider}/redirect?mode=redirect${scopeType ? `&scope_type=${encodeURIComponent(scopeType)}` : ''}${this.isAuthenticated() ? '&intent=link' : ''}`;
         return;
       }
 
+      const allowedOrigin = window.location.origin;
+
       const messageListener = (event: MessageEvent) => {
+        // Rechazar cualquier mensaje que no provenga exactamente del origen de la aplicación
+        if (event.origin !== allowedOrigin) {
+          return;
+        }
+
         if (event.data?.type === 'SYSENG_OAUTH_SUCCESS') {
           cleanup();
-          const { user, token, has_repo_scope } = event.data;
-          this.setSession({ user, token });
-          observer.next({ user, token, has_repo_scope });
-          observer.complete();
+          const hasRepoScope = Boolean(event.data.has_repo_scope);
+          this.fetchMe().subscribe({
+            next: user => {
+              this.setSession({ user });
+              observer.next({ user, has_repo_scope: hasRepoScope });
+              observer.complete();
+            },
+            error: () => {
+              observer.error(new Error('No se pudo verificar la sesión tras autenticar.'));
+            },
+          });
         } else if (event.data?.type === 'SYSENG_OAUTH_ERROR') {
           cleanup();
           observer.error(new Error(event.data.message || 'Error durante la autenticación social.'));
@@ -363,7 +366,6 @@ export class AuthService {
       const checkInterval = setInterval(() => {
         if (popup && popup.closed) {
           cleanup();
-          // No emitir error si ya completó
         }
       }, 800);
 
@@ -403,41 +405,40 @@ export class AuthService {
   }
 
   clearSession(redirect = false) {
-    localStorage.removeItem('syseng_token');
-    localStorage.removeItem('syseng_user');
+    try {
+      localStorage.removeItem('syseng_token');
+      localStorage.removeItem('syseng_user');
+    } catch {}
     this._user.set(null);
     if (redirect) {
       this.router.navigate(['/']);
     }
   }
 
-  getToken(): string | null {
-    return localStorage.getItem('syseng_token');
-  }
-
-  // Diagnóstico onboarding — se mantiene en localStorage porque es estado local del estudiante
+  // Diagnóstico onboarding — estado local no sensible de UI
   isDiagnosticCompleted(email?: string): boolean {
     if (typeof window === 'undefined') return true;
-    const targetEmail = (email || this._user()?.email || '').toLowerCase().trim();
-    if (!targetEmail) return true;
-    const userKey = `syseng_${targetEmail}_diagnostic_completed`;
-    const val = localStorage.getItem(userKey);
-    if (val !== null) return val === 'true';
-    return false;
+    try {
+      const targetEmail = (email || this._user()?.email || 'guest').toLowerCase().trim();
+      const userKey = `syseng_${targetEmail}_diagnostic_completed`;
+      const val = localStorage.getItem(userKey);
+      return val === 'true';
+    } catch {
+      return false;
+    }
   }
 
-  saveDiagnosticResult(result: any, email?: string): void {
+  saveDiagnosticResult(result: any, email?: string) {
     if (typeof window === 'undefined') return;
-    const targetEmail = (email || this._user()?.email || '').toLowerCase().trim();
-    if (!targetEmail) return;
+    const targetEmail = (email || this._user()?.email || 'guest').toLowerCase().trim();
     localStorage.setItem(`syseng_${targetEmail}_diagnostic_completed`, 'true');
     localStorage.setItem(`syseng_${targetEmail}_diagnostic_result`, JSON.stringify(result));
   }
 
-  getDiagnosticResult(email?: string): any {
+  getDiagnosticResult(email?: string): any | null {
     if (typeof window === 'undefined') return null;
-    const targetEmail = (email || this._user()?.email || '').toLowerCase().trim();
     try {
+      const targetEmail = (email || this._user()?.email || 'guest').toLowerCase().trim();
       const raw = localStorage.getItem(`syseng_${targetEmail}_diagnostic_result`);
       return raw ? JSON.parse(raw) : null;
     } catch {

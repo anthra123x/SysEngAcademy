@@ -116,15 +116,6 @@ final class LanguageRegistry
                 'piston_runtime' => 'rust',
                 'piston_version' => '1.68.2',
             ],
-            [
-                'id' => 'bash',
-                'label' => 'Bash',
-                'mode' => 'shell',
-                'sample' => self::bashSample(),
-                'engine' => 'piston',
-                'piston_runtime' => 'bash',
-                'piston_version' => '5.2.0',
-            ],
         ];
     }
 
@@ -272,14 +263,6 @@ CODE;
 fn main() {
     println!("¡Hola, mundo!");
 }
-CODE;
-    }
-
-    private static function bashSample(): string
-    {
-        return <<<'CODE'
-#!/bin/bash
-echo "¡Hola, mundo!"
 CODE;
     }
 }

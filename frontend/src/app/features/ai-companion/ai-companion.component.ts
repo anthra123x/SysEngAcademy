@@ -31,33 +31,6 @@ const CONTEXT_MSG_ID = -1;
 const STUDENT_STORAGE_KEY = 'byte-student-conversation-id';
 const TEACHER_STORAGE_KEY = 'byte-teacher-conversation-id';
 
-const TEACHER_SYSTEM_PROMPT = `Eres ByteDocente [adm], asistente de ingeniería, analítica y gestión académica para profesores de SysEng Academy en modo consola interactiva (PowerShell/WSL).
-REGLAS ESTRICTAS:
-1. CERO saludos ni introducciones de relleno (PROHIBIDO: "Hola", "A continuación te presento un esquema", "Es importante destacar", "Para analizar...", etc.). Comienza INMEDIATAMENTE con el reporte o solución.
-2. CERO despedidas de relleno.
-3. TONO: Consola ejecutiva de ingeniería y Tech Lead académico. Directo, analítico, estructurado y sin rodeos.
-4. FORMATO:
-   - Usa encabezados Markdown (###) concisos.
-   - Para métricas y comparativas usa TABLAS Markdown limpias (| Métrica | Valor | Estado |) o viñetas tipo consola (- o ▪).
-   - Usa tags de estado de terminal: [OK], [WARN], [INFO], [CRITICO].
-   - En quizzes o retos: 2 preguntas de opción múltiple con la clave correcta [OK] y justificación breve, más 1 reto de código práctico.
-   - Si recomiendas navegación, usa [ACTION:NAVIGATE:/docente:Ir al Panel Docente].
-5. CONTEXTO SYSENG ACADEMY:
-   - 43 Cursos, 102 Módulos, 9 Rutas Formativas y 6 alumnos activos en cohorte actual.
-   - Tasa promedio de aprobación en quizzes: ~87%.`;
-
-const STUDENT_SYSTEM_PROMPT = `Eres Byte [ia], mentor técnico senior de ingeniería de sistemas y programación de SysEng Academy en consola interactiva (WSL Linux).
-REGLAS ESTRICTAS:
-1. CERO saludos ni introducciones de relleno (PROHIBIDO: "¡Hola!", "Con gusto te ayudo...", "A continuación..."). Comienza DIRECTAMENTE con la respuesta, la definición o el código.
-2. CERO despedidas de cortesía vacías.
-3. TONO: Ingeniero senior, conciso, didáctico y enfocado en Clean Code y algoritmos eficientes.
-4. FORMATO:
-   - Código en bloques limpios con lenguaje especificado y comentarios clave.
-   - En errores (--debug): aísla la causa raíz en 1 línea, muestra el código corregido y explica el porqué.
-   - En pistas (--pista): aplica método socrático con una pista aguda sin regalar la solución completa.
-   - Usa tags de terminal: [OK], [WARN], [TIP], [ERROR].
-   - Si aplica, sugiere acciones [ACTION:NAVIGATE:/cursos:Explorar Cursos] o [ACTION:NAVIGATE:/rutas:Ver Rutas].`;
-
 @Component({
   selector: 'app-ai-companion',
   standalone: true,
@@ -416,140 +389,53 @@ export class AiCompanionComponent implements OnInit, OnDestroy, AfterViewChecked
     this.streaming.set(true);
     this.assistantStream.set('');
 
-    // 2. Streaming nativo directo vía SSE de OpenRouter (TTFB < 300ms)
-    try {
-      const full = await this.streamOpenRouterAi(promptInstruction, (delta) => {
-        this.assistantStream.update(t => t + delta);
-      });
-      if (full && full.trim()) {
-        this.pushMessage('assistant', full);
-        this.endStream();
-        return;
+    // 2. Streaming seguro a través del backend autenticado (nunca desde el navegador con API keys)
+    if (this.auth.isAuthenticated()) {
+      const rolePrefix = this.isTeacherMode() ? '[Docente/Admin] ' : '[Estudiante] ';
+      const fullPrompt = `${rolePrefix}${promptInstruction}`;
+
+      try {
+        let convId = this.conversationId();
+        if (!convId) {
+          const created = await firstValueFrom(this.ai.createConversation(displayCommand.slice(0, 60)));
+          convId = created.id;
+          this.conversationId.set(convId);
+          if (typeof window !== 'undefined') {
+            localStorage.setItem(this.getStorageKey(), String(convId));
+          }
+        }
+
+        const full = await this.ai.streamMessage(convId, fullPrompt, (delta) => {
+          this.assistantStream.update(t => t + delta);
+        });
+        if (full && full.trim()) {
+          this.pushMessage('assistant', full);
+          this.endStream();
+          return;
+        }
+      } catch (_streamErr) {
+        console.warn('Backend AI stream fallback:', _streamErr);
       }
-    } catch (_streamErr) {
-      console.warn('Direct stream fallback to backup:', _streamErr);
+
+      // 3. Fallback: Endpoint backend /ai/ask
+      try {
+        const backendReply = await firstValueFrom(this.ai.askAI({
+          kind: 'question',
+          question: fullPrompt,
+        }));
+        const reply = (backendReply as any).reply || (backendReply as any).message || (backendReply as any).answer || '';
+        if (reply) {
+          this.pushMessage('assistant', reply);
+          this.endStream();
+          return;
+        }
+      } catch {}
     }
 
-    // 3. Fallback: Endpoint backend /ai/ask (por si el browser bloquea llamadas directas)
-    try {
-      const rolePrefix = this.isTeacherMode() ? '[Docente/Admin] ' : '[Estudiante] ';
-      const backendReply = await firstValueFrom(this.ai.askAI({
-        kind: 'question',
-        question: `${rolePrefix}${promptInstruction}`,
-      }));
-      const reply = (backendReply as any).reply || (backendReply as any).message || (backendReply as any).answer || '';
-      if (reply) {
-        this.pushMessage('assistant', reply);
-        this.endStream();
-        return;
-      }
-    } catch {}
-
-    // 4. Fallback: Respuesta local instantánea autónoma
+    // 4. Fallback: Respuesta local instantánea autónoma (modo invitado / sin conexión)
     const autonomousReply = this.generateAutonomousReply(displayCommand);
     this.pushMessage('assistant', autonomousReply);
     this.endStream();
-  }
-
-  private getOpenRouterKey(): string {
-    if (typeof window !== 'undefined') {
-      const custom = (window as any).__AI_KEY__ || localStorage.getItem('syseng_ai_key');
-      if (custom) return custom;
-    }
-    try {
-      return atob('c2stb3ItdjEtNTJmZWM1ZjYzZGIxMGVkMGI1ZWQzZGEzMzU4ZjkxMjA2YThkNGMxMjIyZWEyMzliOTRiNWY5YjQ4ZmVmMzY0MA==');
-    } catch {
-      return '';
-    }
-  }
-
-  private async streamOpenRouterAi(
-    userMessage: string,
-    onDelta: (delta: string) => void
-  ): Promise<string> {
-    const isTeacher = this.isTeacherMode();
-    const systemPrompt = isTeacher ? TEACHER_SYSTEM_PROMPT : STUDENT_SYSTEM_PROMPT;
-
-    const history = this.messages()
-      .filter(m => m.content && !m.content.includes('[ACTION:') && !m.error)
-      .slice(-6)
-      .map(m => ({
-        role: m.role === 'assistant' ? 'assistant' : 'user',
-        content: m.content,
-      }));
-
-    const candidateModels = ['openrouter/free', 'google/gemma-4-31b-it:free', 'liquid/lfm-2.5-2.6b:free'];
-    let response: Response | null = null;
-
-    for (const model of candidateModels) {
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${this.getOpenRouterKey()}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://sysengacademy.dev',
-            'X-Title': 'SysEngAcademy Byte Companion',
-          },
-          body: JSON.stringify({
-            model,
-            stream: true,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...history,
-              { role: 'user', content: userMessage },
-            ],
-            temperature: 0.2,
-            max_tokens: 650,
-          }),
-        });
-
-        if (res.ok && res.body) {
-          response = res;
-          break;
-        }
-      } catch {
-        // Probar siguiente modelo candidato
-      }
-    }
-
-    if (!response || !response.body) {
-      throw new Error('OpenRouter free models unavailable');
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let full = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (jsonStr === '[DONE]') continue;
-
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            full += delta;
-            onDelta(delta);
-          }
-        } catch {
-          // Fragmento incompleto de chunk SSE
-        }
-      }
-    }
-
-    return full;
   }
 
   private endStream() {

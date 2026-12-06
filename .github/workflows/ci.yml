@@ -1,0 +1,147 @@
+name: CI — Build, Tests, Docker & Security Scan
+
+on:
+  push:
+    branches: [main, 'fix/*', 'feature/*', 'refactor/*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend (Bun Test & Angular Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: bun install --frozen-lockfile
+
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: bun test src
+
+      - name: Build production bundle
+        working-directory: frontend
+        run: bun run build
+
+      - name: Verify no third-party API secrets in browser bundle
+        run: |
+          if grep -rnE "sk-or-v1-|re_[A-Za-z0-9]{18,}" frontend/dist/; then
+            echo "ERROR: Third-party secret detected in compiled frontend bundle!"
+            exit 1
+          fi
+
+  backend:
+    name: Backend (Laravel Migrations, Seed & PHPUnit)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: syseng_academy_test
+          POSTGRES_USER: syseng
+          POSTGRES_PASSWORD: syseng_local_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U syseng -d syseng_academy_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:dGVzdGluZ2tleW9ubHlzYWZldG9jb21taXQxMjM0NTY=
+      APP_URL: http://localhost:8000
+      APP_LOCALE: es
+      APP_FALLBACK_LOCALE: es
+      FRONTEND_URL: https://www.sysengacademy.site
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+      DB_DATABASE: syseng_academy_test
+      DB_USERNAME: syseng
+      DB_PASSWORD: syseng_local_test
+      DB_SSLMODE: disable
+      CACHE_STORE: array
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+      MAIL_MAILER: array
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pgsql, pdo_pgsql, mbstring, xml, curl, zip, bcmath, intl
+          coverage: none
+
+      - name: Install Composer dependencies
+        working-directory: backend
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Check PHP syntax across backend
+        working-directory: backend
+        run: find app database routes config tests -name "*.php" -print0 | xargs -0 -n1 php -l
+
+      - name: Run database migrations and seeders on ephemeral PostgreSQL
+        working-directory: backend
+        run: php artisan migrate --force && php artisan db:seed --force
+
+      - name: Run PHPUnit test suite
+        working-directory: backend
+        run: php artisan test
+
+  docker-smoke:
+    name: Docker Container Build & Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend production image
+        run: docker build -f backend/Dockerfile -t syseng-backend:ci backend
+
+      - name: Smoke test Nginx + PHP-FPM + Laravel /api/ping
+        run: |
+          docker run -d --name syseng-smoke \
+            -p 8089:8089 \
+            -e PORT=8089 \
+            -e APP_ENV=production \
+            -e APP_KEY="base64:dGVzdGluZ2tleW9ubHlzYWZldG9jb21taXQxMjM0NTY=" \
+            -e LOG_CHANNEL=stderr \
+            -e RUN_MIGRATIONS_ON_BOOT=false \
+            -e ENABLE_WORKERS=false \
+            syseng-backend:ci
+          trap "docker rm -f syseng-smoke || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8089/api/ping | grep -q "pong"; then
+              echo "Container smoke check passed!"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs syseng-smoke
+          exit 1
+
+  secret-scan:
+    name: Static Secret & Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan repository for embedded API keys and hardcoded credentials
+        run: |
+          PATTERN="sk-or-""v1-|cmVf""WlF2|c2st""b3It|re_[A-Za-z0-9]{18,}"
+          if git grep -nE "$PATTERN" -- ':(exclude)docs/ANALISIS_ARQUITECTURA_Y_HALLAZGOS.md' ':(exclude).github/workflows/ci.yml'; then
+            echo "ERROR: Potential hardcoded secret found in repository!"
+            exit 1
+          fi
+          echo "Secret scan clean."

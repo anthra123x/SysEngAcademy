@@ -14,7 +14,7 @@ RUN apk add --no-cache \
     icu-dev \
     oniguruma-dev
 
-# Instalar extensiones PHP requeridas por Laravel y PostgreSQL
+# Instalar extensiones PHP requeridas por Laravel, PostgreSQL y Redis
 RUN docker-php-ext-install \
     pdo_pgsql \
     pgsql \
@@ -22,7 +22,11 @@ RUN docker-php-ext-install \
     opcache \
     zip \
     intl \
-    pcntl
+    pcntl \
+    && apk add --no-cache --virtual .build-deps $PHPIZE_DEPS \
+    && pecl install redis \
+    && docker-php-ext-enable redis \
+    && apk del .build-deps
 
 # Copiar Composer binario oficial
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
@@ -45,12 +49,14 @@ COPY . .
 # Generar autoload optimizado
 RUN composer dump-autoload --optimize --no-dev --ignore-platform-reqs
 
-# Copiar configuraciones de Nginx, Supervisor, OPcache y Entrypoint
+# Copiar configuraciones de Nginx, Supervisor, OPcache, Workers y Entrypoint
 COPY docker/opcache.ini /usr/local/etc/php/conf.d/opcache.ini
 COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 COPY docker/supervisord.conf /etc/supervisord.conf
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint
-RUN chmod +x /usr/local/bin/docker-entrypoint
+COPY docker/run-worker.sh /usr/local/bin/run-worker
+COPY docker/run-scheduler.sh /usr/local/bin/run-scheduler
+RUN chmod +x /usr/local/bin/docker-entrypoint /usr/local/bin/run-worker /usr/local/bin/run-scheduler
 
 EXPOSE 8000 10000
 

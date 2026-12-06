@@ -87,6 +87,7 @@ class CourseSeeder extends Seeder
                         $this->command?->error("  ✗ Falló reintento para {$slug}: {$e2->getMessage()}");
                     }
                 }
+            }
         }
 
         // Invalidar caché de lecciones para que los estudiantes vean las preguntas actualizadas de inmediato

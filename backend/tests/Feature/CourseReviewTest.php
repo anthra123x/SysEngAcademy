@@ -4,11 +4,12 @@ namespace Tests\Feature;
 
 use App\Models\Course;
 use App\Models\User;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
 class CourseReviewTest extends TestCase
 {
+    use DatabaseTransactions;
     public function test_can_list_course_reviews_and_stats(): void
     {
         $course = Course::where('is_published', true)->first();

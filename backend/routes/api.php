@@ -18,8 +18,7 @@ use App\Http\Controllers\Api\SocialAuthController;
 use App\Http\Controllers\Api\TeacherController;
 use Illuminate\Support\Facades\Route;
 
-// Public routes (Rate limited para prevenir abusos y ataques DoS / fuerza bruta)
-// Endpoints de salud y calentamiento continuo para cron-job.org y monitores uptime
+// Readiness check: verifica PostgreSQL (y Redis si CACHE_STORE=redis) devolviendo 503 ante degradación
 Route::match(['GET', 'HEAD'], '/health', function () {
     $dbOk = false;
     try {
@@ -27,14 +26,28 @@ Route::match(['GET', 'HEAD'], '/health', function () {
         $dbOk = true;
     } catch (\Throwable) {}
 
+    $cacheDriver = config('cache.default');
+    $cacheOk = true;
+    if ($cacheDriver === 'redis') {
+        $cacheOk = false;
+        try {
+            \Illuminate\Support\Facades\Redis::connection()->ping();
+            $cacheOk = true;
+        } catch (\Throwable) {}
+    }
+
+    $healthy = $dbOk && $cacheOk;
+
     return response()->json([
-        'status' => 'ok',
+        'status' => $healthy ? 'ok' : 'degraded',
         'service' => 'SysEng Academy API',
         'database' => $dbOk ? 'connected' : 'error',
+        'cache' => $cacheOk ? $cacheDriver : 'error',
         'timestamp' => now()->timestamp,
-    ]);
+    ], $healthy ? 200 : 503);
 })->middleware('throttle:60,1');
 
+// Liveness check rápido sin consultar dependencias externas
 Route::match(['GET', 'HEAD'], '/ping', fn () => response('pong', 200, ['Content-Type' => 'text/plain']))->middleware('throttle:60,1');
 
 Route::match(['GET', 'HEAD'], '/cron/keep-alive', function () {
@@ -45,21 +58,23 @@ Route::match(['GET', 'HEAD'], '/cron/keep-alive', function () {
     } catch (\Throwable) {}
 
     return response()->json([
-        'status' => 'alive',
-        'database' => $dbOk ? 'warm' : 'retry',
+        'status' => $dbOk ? 'alive' : 'degraded',
+        'database' => $dbOk ? 'warm' : 'error',
         'timestamp' => now()->timestamp,
-    ]);
+    ], $dbOk ? 200 : 503);
 })->middleware('throttle:60,1');
 
-Route::get('/auth/{provider}/redirect', [SocialAuthController::class, 'redirect'])->whereIn('provider', ['google', 'github']);
-Route::get('/auth/{provider}/callback', [SocialAuthController::class, 'callback'])->whereIn('provider', ['google', 'github']);
-Route::post('/auth/{provider}/callback', [SocialAuthController::class, 'callback'])->whereIn('provider', ['google', 'github']);
-Route::post('/auth/{provider}/exchange', [SocialAuthController::class, 'exchange'])->whereIn('provider', ['google', 'github'])->middleware('throttle:30,1');
+Route::get('/auth/{provider}/redirect', [SocialAuthController::class, 'redirect'])->whereIn('provider', ['google', 'github'])->middleware('throttle:20,1');
+Route::get('/auth/{provider}/callback', [SocialAuthController::class, 'callback'])->whereIn('provider', ['google', 'github'])->middleware('throttle:30,1');
+Route::post('/auth/{provider}/callback', [SocialAuthController::class, 'callback'])->whereIn('provider', ['google', 'github'])->middleware('throttle:30,1');
+Route::post('/auth/{provider}/exchange', [SocialAuthController::class, 'exchange'])->whereIn('provider', ['google', 'github'])->middleware('throttle:20,1');
+Route::post('/auth/refresh', [AuthController::class, 'refresh'])->middleware('throttle:30,1');
+Route::post('/auth/logout', [AuthController::class, 'logout'])->middleware('throttle:30,1');
 Route::post('/auth/register', [AuthController::class, 'register'])->middleware('throttle:15,1');
 Route::post('/auth/register/request-code', [AuthController::class, 'requestRegistrationCode'])->middleware('throttle:15,1');
 Route::post('/auth/register/confirm', [AuthController::class, 'confirmRegistration'])->middleware('throttle:15,1');
 Route::post('/auth/register/resend-code', [AuthController::class, 'resendRegistrationCode'])->middleware('throttle:6,1');
-Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:20,1');
+Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
 Route::post('/auth/verify-email', [AuthController::class, 'verifyEmail'])->middleware('throttle:15,1');
 Route::post('/auth/resend-verification', [AuthController::class, 'resendVerification'])->middleware('throttle:6,1');
 Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:6,1');
@@ -77,13 +92,14 @@ Route::get('/courses/{course}/forum', [ForumController::class, 'index']);
 Route::get('/forum/posts/{id}', [ForumController::class, 'show']);
 Route::get('/leaderboard', [LeaderboardController::class, 'index']);
 
-// Code execution routes (public, rate limited)
-Route::get('/languages', [CodeExecutionController::class, 'languages']);
-Route::post('/code/execute', [CodeExecutionController::class, 'execute'])->middleware('throttle:30,1');
+// Catálogo público de lenguajes soportados por la plataforma/sandbox
+Route::get('/languages', [CodeExecutionController::class, 'languages'])->middleware('throttle:60,1');
 
 // Protected routes: JWT stateless primero (sin consulta a BD), con
-// fallback a Sanctum para tokens legados / tests.
-Route::middleware('auth:jwt,sanctum')->group(function () {
+// fallback a Sanctum para tokens legados / tests + límite por cuenta/usuario.
+Route::middleware(['auth:jwt,sanctum', 'throttle:api-user'])->group(function () {
+    // Ejecución de código aislada en sandbox externo (autenticado + cuota por usuario)
+    Route::post('/code/execute', [CodeExecutionController::class, 'execute'])->middleware('throttle:30,1');
     // Evaluación asistida por IA (autenticado, rate limited)
     Route::post('/ai/evaluate-challenge', [AiChatController::class, 'evaluateChallenge'])->middleware('throttle:15,1');
     Route::post('/ai/quiz-feedback', [AiChatController::class, 'quizFeedback'])->middleware('throttle:15,1');
@@ -100,7 +116,6 @@ Route::middleware('auth:jwt,sanctum')->group(function () {
     Route::get('/codelab/stream', [\App\Http\Controllers\Api\CodelabController::class, 'stream']);
     Route::post('/codelab/generate-ai-challenge', [\App\Http\Controllers\Api\CodelabController::class, 'generateAiChallenge'])->middleware('throttle:10,1');
 
-    Route::post('/auth/logout', [AuthController::class, 'logout']);
     Route::post('/auth/change-password', [AuthController::class, 'changePassword']);
     Route::get('/auth/me', [AuthController::class, 'me']);
     Route::post('/auth/test-email', [AuthController::class, 'testEmail'])->middleware('throttle:6,1');

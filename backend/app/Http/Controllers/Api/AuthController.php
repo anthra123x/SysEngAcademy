@@ -7,6 +7,7 @@ use App\Modules\Auth\DTOs\LoginDTO;
 use App\Modules\Auth\DTOs\RegisterDTO;
 use App\Modules\Auth\Services\AuthService;
 use App\Rules\StrongPassword;
+use App\Services\AuthTokenService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -15,6 +16,27 @@ class AuthController extends Controller
     public function __construct(
         protected AuthService $authService
     ) {}
+
+    private function respondWithAuthCookies(array $result, Request $request, int $status = 200): JsonResponse
+    {
+        $token = $result['token'] ?? null;
+        $refreshToken = $result['refresh_token'] ?? null;
+
+        unset($result['token'], $result['refresh_token']);
+        $result['authenticated'] = true;
+
+        $response = response()->json($result, $status);
+
+        if (is_string($token) && $token !== '') {
+            $response->withCookie(AuthTokenService::makeAccessCookie($token, $request));
+        }
+
+        if (is_string($refreshToken) && $refreshToken !== '') {
+            $response->withCookie(AuthTokenService::makeRefreshCookie($refreshToken, $request));
+        }
+
+        return $response;
+    }
 
     public function requestRegistrationCode(Request $request): JsonResponse
     {
@@ -70,7 +92,7 @@ class AuthController extends Controller
             code: $validated['code']
         );
 
-        return response()->json($result, 201);
+        return $this->respondWithAuthCookies($result, $request, 201);
     }
 
     public function resendRegistrationCode(Request $request): JsonResponse
@@ -146,13 +168,40 @@ class AuthController extends Controller
         $dto = LoginDTO::fromArray($validated);
         $result = $this->authService->login($dto);
 
-        return response()->json($result);
+        return $this->respondWithAuthCookies($result, $request);
+    }
+
+    public function refresh(Request $request): JsonResponse
+    {
+        $refreshCookie = $request->cookies->get(AuthTokenService::refreshCookieName());
+        $rotated = $this->authService->refresh(is_string($refreshCookie) ? $refreshCookie : null);
+
+        if (!$rotated) {
+            $response = response()->json([
+                'message' => 'La sesión expiró o fue revocada. Inicia sesión nuevamente.',
+            ], 401);
+
+            foreach (AuthTokenService::forgetAuthCookies($request) as $cookie) {
+                $response->withCookie($cookie);
+            }
+
+            return $response;
+        }
+
+        return $this->respondWithAuthCookies($rotated, $request);
     }
 
     public function logout(Request $request): JsonResponse
     {
-        $result = $this->authService->logout();
-        return response()->json($result);
+        $refreshCookie = $request->cookies->get(AuthTokenService::refreshCookieName());
+        $result = $this->authService->logout(is_string($refreshCookie) ? $refreshCookie : null);
+
+        $response = response()->json($result);
+        foreach (AuthTokenService::forgetAuthCookies($request) as $cookie) {
+            $response->withCookie($cookie);
+        }
+
+        return $response;
     }
 
     public function me(Request $request): JsonResponse
@@ -192,7 +241,12 @@ class AuthController extends Controller
             newPassword: $validated['password']
         );
 
-        return response()->json($result);
+        $response = response()->json($result);
+        foreach (AuthTokenService::forgetAuthCookies($request) as $cookie) {
+            $response->withCookie($cookie);
+        }
+
+        return $response;
     }
 
     public function changePassword(Request $request): JsonResponse
@@ -216,7 +270,7 @@ class AuthController extends Controller
             currentPassword: $validated['current_password'] ?? null
         );
 
-        return response()->json($result);
+        return $this->respondWithAuthCookies($result, $request);
     }
 
     public function testEmail(Request $request): JsonResponse
